@@ -899,7 +899,7 @@ async function ensureHtmlRenderApp() {
   const bin = await ensureHtmlRenderBin();
   const plistPath = `${appPath}/Contents/Info.plist`;
   await fs.mkdir(`${appPath}/Contents/MacOS`, { recursive: true });
-  const sync = await exec("/bin/sh", ["-c", '[ -x "$2" ] && [ ! "$1" -nt "$2" ] || cp -f "$1" "$2"', "sh", bin, appExec], {
+  const sync = await exec("/bin/sh", ["-c", '[ -x "$2" ] && [ ! "$1" -nt "$2" ] || { rm -f "$2" && cp "$1" "$2"; }', "sh", bin, appExec], {
     timeout: 5000,
   }).catch(() => null);
   if (sync?.code !== 0) return null;
