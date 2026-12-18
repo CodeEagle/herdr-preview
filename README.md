@@ -6,7 +6,7 @@ A unified, fast, **Load-Before-Show** file and web preview mod for the [Herdr](h
 
 ## Features
 
-- **Unified Local & Remote `Cmd+Click`**: Intercepts file paths (`path`, `path:line:col`, `path#L5-L12`, `~/...`, `file://`, `sandbox:/`) and remote `localhost` / OAuth loopback URLs in both local and remote terminals.
+- **Unified Local & Remote `Cmd+Click`**: Intercepts file paths (`path`, `path:line:col`, `path#L5-L12`, `~/...`, `file://`, `sandbox:/`) and both local & remote `localhost` / `127.0.0.1` / `[::1]` dev-server URLs directly in the right-sidebar WebView (with clear **Local / Remote** badges and automatic SSH port forwarding + collision-free port remapping for remote services; OAuth sign-in callbacks open in your system browser).
 - **Zero-Latency Loading Pill**: Shows a bottom-center floating spinner pill with stage progress, machine badge, and one-click cancel (`×`) immediately on click, opening the preview only once content and assets are ready.
 - **SHA-256 Content-Hash Cache**: Probes remote files and relative assets in a single SSH round-trip (`openssl`/`sha256sum`) and serves unchanged files directly from `cache/by-hash/` and `cache/bundles/` with zero re-download and automatic 3-day LRU cleanup.
 - **Markdown with Inline Images**: Splits Markdown into selectable `TextView.markdown` blocks and native GPUI image cards supporting relative paths, `~/`, `file://`, `http(s)://`, `data:` URIs, and HTML `<img>` tags, plus `Preview | Source` toggle and click-to-zoom.

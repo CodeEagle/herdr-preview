@@ -224,6 +224,18 @@ const callbackIn = (url) => {
   return null;
 };
 
+export function rewriteLoopbackUrl(href, localPort) {
+  if (!Number.isInteger(localPort) || localPort < 1 || localPort > 65535) return href;
+  try {
+    const u = new URL(href);
+    if (!isLoopback(u.hostname)) return href;
+    u.port = String(localPort);
+    return u.href;
+  } catch {
+    return href;
+  }
+}
+
 export function loopbackTarget(href) {
   const direct = loopbackPort(href);
   if (direct) return { ...direct, auth: false };
@@ -412,12 +424,18 @@ export function linkClick(click) {
   const cwd = typeof src.cwd === "string" && src.cwd.startsWith("/") && !hasControl(src.cwd) ? src.cwd : null;
   const space = typeof src.space === "string" && src.space && !hasControl(src.space) ? src.space : null;
 
-  // 1. HTTP(S) links: only remote localhost / OAuth loopback redirects need SSH port forwarding.
+  // 1. HTTP(S) links:
+  //    - Remote terminals: intercept localhost URLs AND OAuth loopback redirects (SSH port forwarding + sidebar WebView).
+  //    - Local terminals: intercept direct localhost / 127.0.0.1 / [::1] URLs (open in sidebar WebView),
+  //      while passing external URLs and OAuth redirects to the system browser.
   if (link.kind === "url" && !/^(file|sandbox):/i.test(link.url ?? link.raw ?? "")) {
-    if (!machine) return null;
     const rawUrl = typeof link.url === "string" && !hasControl(link.url) ? link.url : null;
     const page = rawUrl ? classify(rawUrl, null) : null;
-    return page?.kind === "web" && loopbackTarget(page.url) ? { kind: "web", machine, url: page.url } : null;
+    if (page?.kind !== "web") return null;
+    const lb = loopbackTarget(page.url);
+    if (!lb) return null;
+    if (!machine && lb.auth) return null;
+    return { kind: "web", machine, url: page.url };
   }
 
   // 2. File links (`file` kind, `file://`, `sandbox:/`): handled uniformly for local & remote!
@@ -509,7 +527,8 @@ export function activeLoads(value, now = Date.now()) {
 export function initialStage(target) {
   if (target?.kind === "web") {
     const lb = loopbackTarget(target.url);
-    return lb ? `Forwarding :${lb.port}…` : "Opening link…";
+    if (lb) return target.machine ? `Forwarding :${lb.port}…` : `Opening localhost:${lb.port}…`;
+    return "Opening link…";
   }
   const name = baseName(target?.path || target?.raw || "file");
   return `Loading ${name}…`;
@@ -529,7 +548,7 @@ export function parseClicks(text) {
   return list.filter((j) => {
     if (!j || typeof j.id !== "string" || !Number.isFinite(j.at)) return false;
     if (!(j.machine === null || (typeof j.machine === "string" && j.machine.length > 0 && !hasControl(j.machine)))) return false;
-    if (j.kind === "web") return Boolean(j.machine) && typeof j.url === "string" && classify(j.url, null)?.kind === "web";
+    if (j.kind === "web") return typeof j.url === "string" && classify(j.url, null)?.kind === "web";
     if (j.kind !== "file") return false;
     if (!validOptStr(j.terminal) || !validOptStr(j.space) || !validOptStr(j.loadId) || !validOptStr(j.repairTerminal)) return false;
     if (j.cwd !== undefined && j.cwd !== null && !(typeof j.cwd === "string" && j.cwd.startsWith("/") && !hasControl(j.cwd))) return false;

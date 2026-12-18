@@ -99,7 +99,7 @@ test("linkClick handles BOTH local (machine===null) and remote (machine!==null) 
   assert.equal(sandboxUri?.category, "code");
 });
 
-test("URL port forwarding only intercepts remote loopback & OAuth callbacks, passing local & external URLs", () => {
+test("URL routing intercepts both remote & local localhost URLs, remote OAuth callbacks, and passes external/local-OAuth URLs", () => {
   const loop5173 = ["http:", "", "localhost:5173", "app"].join("/");
   const remoteLocal = m.linkClick({
     link: { kind: "url", raw: loop5173, url: loop5173 },
@@ -120,7 +120,15 @@ test("URL port forwarding only intercepts remote loopback & OAuth callbacks, pas
     link: { kind: "url", raw: loop5173, url: loop5173 },
     source: { terminal: "t1", machine: null, cwd: "/Users/lincoln" },
   });
-  assert.equal(localLoop, null);
+  assert.deepEqual(localLoop, { kind: "web", machine: null, url: loop5173 });
+
+  const localOauth = m.linkClick({
+    link: { kind: "url", raw: oauthUrl, url: oauthUrl },
+    source: { terminal: "t1", machine: null, cwd: "/Users/lincoln" },
+  });
+  assert.equal(localOauth, null);
+
+  assert.equal(m.rewriteLoopbackUrl(`${loop5173}?a=1#h`, 54321), "http://localhost:54321/app?a=1#h");
 
   const external = m.linkClick({
     link: { kind: "url", raw: extHttps("docs.invalid", "readme"), url: extHttps("docs.invalid", "readme") },

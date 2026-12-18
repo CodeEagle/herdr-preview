@@ -511,6 +511,7 @@ export class FilesController {
       const ok = await host.sendHtmlDock({ action: "float" });
       if (!ok) {
         await host.openHtmlInteractiveWindow(w.localHtml, w.title || w.name, w.baseDir, {
+          url: w.url || undefined,
           remoteMachine: w.remoteMachine ?? null,
           remoteRoot: w.remoteRoot ?? null,
         });
@@ -563,6 +564,7 @@ export class FilesController {
       cx.spawn(async (cx) => {
         try {
           const ok = await host.openHtmlInteractiveWindow(w.localHtml, w.title || w.name, w.baseDir, {
+            url: w.url || undefined,
             remoteMachine: w.remoteMachine ?? null,
             remoteRoot: w.remoteRoot ?? null,
             dock,
@@ -847,6 +849,14 @@ export class FilesController {
 
     if (this.web) {
       const w = this.web;
+      const isLive = Boolean(w.isLiveUrl && w.url);
+      const isRemote = Boolean(w.remoteMachine);
+      const originText = isRemote ? `远端 · ${w.remoteMachine}` : "本地";
+      const portMapNote = isLive && w.remapped ? `→:${w.localPort}` : null;
+      const urlTooltip = isLive
+        ? `${w.originalUrl || w.url}${w.remapped ? `\nLocal tunnel: ${w.url}` : ""}`
+        : (w.path || w.name);
+
       const hdrBtn = (id, ic, tip, onClick, active = false) =>
         h_flex()
           .id(id)
@@ -897,25 +907,54 @@ export class FilesController {
                 .on_click((_e, cx) => this.closeWeb(cx))
                 .child("←"),
             )
-            .child(svg(icon("html")).size(13.5).flex_none().text_color(t.accent))
+            .child(svg(icon(isLive ? "forward" : "html")).size(13.5).flex_none().text_color(isRemote ? t.accent : t.ansi2))
             .child(
               h_flex()
                 .flex_1()
                 .min_w(0)
                 .gap(5)
-                .items_baseline()
-                .child(div().flex_shrink_0().font_medium().text_size(12.5).whitespace_nowrap().child(w.name))
-                .when(Boolean(w.remoteMachine), (el) =>
+                .items_center()
+                .child(
+                  div()
+                    .flex_none()
+                    .px(5)
+                    .py(1)
+                    .rounded(4)
+                    .bg(t.surface)
+                    .border_1()
+                    .border_color(t.border)
+                    .text_size(10.5)
+                    .font_medium()
+                    .text_color(isRemote ? t.accent : t.ansi2)
+                    .whitespace_nowrap()
+                    .tooltip(isRemote ? `Remote machine: ${w.remoteMachine}` : "Local (this Mac)")
+                    .child(originText),
+                )
+                .child(
+                  div()
+                    .min_w(0)
+                    .truncate()
+                    .font_medium()
+                    .text_size(12)
+                    .tooltip(urlTooltip)
+                    .child(w.name),
+                )
+                .when(Boolean(portMapNote), (el) =>
                   el.child(
                     div()
-                      .min_w(0)
-                      .truncate()
-                      .text_size(11)
+                      .flex_none()
+                      .text_size(10.5)
                       .text_color(t.dim)
-                      .tooltip(w.path || w.name)
-                      .child(w.remoteMachine),
+                      .whitespace_nowrap()
+                      .tooltip(`Local tunnel port: ${w.localPort}`)
+                      .child(portMapNote),
                   ),
                 ),
+            )
+            .when(isLive, (el) =>
+              el
+                .child(hdrBtn("web-nav-back", "prev", "Back", (cx) => this.webAction("back", cx)))
+                .child(hdrBtn("web-nav-fwd", "next", "Forward", (cx) => this.webAction("forward", cx))),
             )
             .child(hdrBtn("web-reload", "refresh", "Reload page", (cx) => this.webAction("reload", cx)))
             .child(
@@ -927,22 +966,25 @@ export class FilesController {
                 w.fit !== false,
               ),
             )
-            .child(
-              hdrBtn(
-                "web-source",
-                w.source ? "eye" : "code",
-                w.source ? "Show rendered preview" : "View HTML source",
-                (cx) => this.webAction("toggleSource", cx),
-                w.source,
-              ),
-            )
-            .child(
-              hdrBtn(
-                "web-folder",
-                "folder",
-                w.remoteMachine ? "Open cached folder in Finder" : "Open containing folder in Finder",
-                (cx) => this.webAction("folder", cx),
-              ),
+            .when(!isLive, (el) =>
+              el
+                .child(
+                  hdrBtn(
+                    "web-source",
+                    w.source ? "eye" : "code",
+                    w.source ? "Show rendered preview" : "View HTML source",
+                    (cx) => this.webAction("toggleSource", cx),
+                    w.source,
+                  ),
+                )
+                .child(
+                  hdrBtn(
+                    "web-folder",
+                    "folder",
+                    w.remoteMachine ? "Open cached folder in Finder" : "Open containing folder in Finder",
+                    (cx) => this.webAction("folder", cx),
+                  ),
+                ),
             )
             .child(hdrBtn("web-float", "window", "Pop out to floating window", (cx) => this.floatWeb(cx)))
             .child(hdrBtn("web-browser", "external", "Open in system browser", (cx) => this.webAction("browser", cx)))

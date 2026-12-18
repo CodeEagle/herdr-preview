@@ -937,10 +937,11 @@ export default class HerdrPreview extends View {
     if (!url || typeof url !== "string") return;
     const p = props() ?? {};
     if (/^https?:\/\//i.test(url)) {
-      if (p.machine && m.loopbackTarget(url)) {
+      const lb = m.loopbackTarget(url);
+      if (lb && (p.machine || !lb.auth)) {
         cx.spawn(async (cx) => {
-          const loadId = host.beginLoad({ name: "link", stage: m.initialStage({ kind: "web", url }), machine: p.machine });
-          await host.openWeb(p.machine, url, cx, loadId).catch((e) => fail("Couldn't open link", e));
+          const loadId = host.beginLoad({ name: "link", stage: m.initialStage({ kind: "web", machine: p.machine ?? null, url }), machine: p.machine ?? null });
+          await host.openWeb(p.machine ?? null, url, cx, loadId).catch((e) => fail("Couldn't open link", e));
         });
       } else {
         cx.open_url(url);

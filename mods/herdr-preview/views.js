@@ -162,7 +162,10 @@ export function floatingBar(ui) {
         )
     : null;
 
-  const fwLabel = list.length === 1 ? `:${list[0].port} ${list[0].machine}` : `${list.length} forwards`;
+  const fwLabel =
+    list.length === 1
+      ? `:${list[0].remotePort && list[0].remotePort !== list[0].port ? `${list[0].port}→${list[0].remotePort}` : list[0].port} ${list[0].machine}`
+      : `${list.length} forwards`;
   const fwChip = list.length
     ? stop(
         h_flex()
@@ -1052,7 +1055,16 @@ export function forwardsList(ui) {
         v_flex()
           .flex_1()
           .min_w(0)
-          .child(div().font_semibold().truncate().child(`localhost:${r.port}`))
+          .child(
+            div()
+              .font_semibold()
+              .truncate()
+              .child(
+                r.remotePort && r.remotePort !== r.port
+                  ? `localhost:${r.port} → :${r.remotePort}`
+                  : `localhost:${r.port}`,
+              ),
+          )
           .child(div().text_size(11).text_color(t.dim).truncate().child(`${r.machine} · ${left(r, now)}`)),
       )
       .child(button(t, `fw-open-${r.port}`, "external", `Open localhost:${r.port}`, (cx) => ui.act.open(r, cx)))

@@ -444,35 +444,73 @@ export async function ensureForward(want, sleep) {
   }
 }
 
-async function forward({ machine, target, port, host, auth }, sleep) {
-  let cur = fw.list.find((r) => r.port === port);
+async function pickFreeLocalPort(preferred) {
+  const taken = new Set([...fw.list.map((r) => r.port), ...fw.busy.keys()]);
+  const candidates = [];
+  for (let d = 1; d <= 30; d++) {
+    const p = preferred + d;
+    if (p <= 65535 && !taken.has(p)) candidates.push(p);
+  }
+  for (let i = 0; i < 20; i++) {
+    const p = 49152 + Math.floor(Math.random() * 12000);
+    if (!taken.has(p)) candidates.push(p);
+  }
+  for (const p of candidates) {
+    if (!(await listening(p))) return p;
+  }
+  return null;
+}
+
+async function forward({ machine, target, port: remotePort, host, auth, allowRemap = false }, sleep) {
+  // Reuse an existing live forward to the exact same (machine, remotePort)
+  let cur = fw.list.find((r) => r.machine === machine && (r.remotePort ?? r.port) === remotePort);
   if (cur && !(await alive(cur))) {
     await end(cur.sock, cur.target);
     fw.list = fw.list.filter((r) => r !== cur);
     cur = null;
   }
   if (cur) {
-    if (cur.machine !== machine) {
-      return { error: `Port ${port} on this Mac already forwards to ${cur.machine}. Stop that forward first.` };
-    }
     if (!cur.until) {
       used(cur, auth);
       return { record: cur, reused: true };
     }
     await stopForward(cur);
-    for (let i = 0; i < 6 && (await listening(port)); i++) await sleep(250);
+    for (let i = 0; i < 6 && (await listening(cur.port)); i++) await sleep(250);
   }
-  if (await listening(port)) {
-    return { error: `Port ${port} is already in use on this Mac, so the link would reach that instead.` };
+
+  let localPort = remotePort;
+  const samePortRec = fw.list.find((r) => r.port === localPort);
+  if (samePortRec && !(await alive(samePortRec))) {
+    await end(samePortRec.sock, samePortRec.target);
+    fw.list = fw.list.filter((r) => r !== samePortRec);
+  }
+  const samePortTaken = fw.list.some((r) => r.port === localPort) || (await listening(localPort));
+  if (samePortTaken) {
+    if (!allowRemap || auth) {
+      const other = fw.list.find((r) => r.port === localPort);
+      return {
+        error: other
+          ? `Port ${localPort} on this Mac already forwards to ${other.machine}. Stop that forward first.`
+          : `Port ${localPort} is already in use on this Mac, so the link would reach that instead.`,
+      };
+    }
+    const free = await pickFreeLocalPort(remotePort);
+    if (!free) {
+      return { error: `Port ${remotePort} is in use and no free local port was found.` };
+    }
+    localPort = free;
   }
 
   await fs.mkdir(sockDir(), { recursive: true });
-  const sock = `${sockDir()}/${port}.sock`;
+  const sock = `${sockDir()}/${localPort}.sock`;
   if (sock.length > 84) return { error: `The folder for ssh's control socket is too deep: ${sockDir()}` };
   await end(sock, target);
-  const errFile = `${sockDir()}/${port}.err`;
+  const errFile = `${sockDir()}/${localPort}.err`;
   const remote = host.includes(":") ? `[${host}]` : host;
-  const binds = [`127.0.0.1:${port}:${remote}:${port}`, ...(host === "::1" ? [`[::1]:${port}:${remote}:${port}`] : [])];
+  const binds = [
+    `127.0.0.1:${localPort}:${remote}:${remotePort}`,
+    ...(host === "::1" ? [`[::1]:${localPort}:${remote}:${remotePort}`] : []),
+  ];
   const args = [
     "-f", "-T", "-M", "-S", sock,
     "-o", "BatchMode=yes",
@@ -486,8 +524,18 @@ async function forward({ machine, target, port, host, auth }, sleep) {
     ...(auth ? ["sleep", String(m.AUTH_SECONDS)] : []),
   ];
   const now = Date.now();
-  const record = { port, machine, target, host, sock, started: now, until: auth ? now + m.AUTH_SECONDS * 1000 : null, pending: true };
-  fw.list = [...fw.list.filter((x) => x.port !== port), record];
+  const record = {
+    port: localPort,
+    remotePort,
+    machine,
+    target,
+    host,
+    sock,
+    started: now,
+    until: auth ? now + m.AUTH_SECONDS * 1000 : null,
+    pending: true,
+  };
+  fw.list = [...fw.list.filter((x) => x.port !== localPort), record];
   await saveForwards();
   const script = 'e=$1; shift; exec /usr/bin/ssh "$@" </dev/null >/dev/null 2>"$e"';
   const r = await exec("/bin/sh", ["-c", script, "sh", errFile, ...args], { timeout: 30_000 }).catch((e) => ({ code: -1, stderr: message(e) }));
@@ -500,7 +548,7 @@ async function forward({ machine, target, port, host, auth }, sleep) {
     } catch {
       why = r.stderr?.trim() ?? "";
     }
-    return { error: `Couldn't forward port ${port} from ${machine}${why ? `: ${why}` : "."}` };
+    return { error: `Couldn't forward port ${remotePort} from ${machine}${why ? `: ${why}` : "."}` };
   }
   const up = { ...record, pending: false };
   fw.list = fw.list.map((x) => (x === record ? up : x));
@@ -992,11 +1040,13 @@ export async function openHtmlInteractiveWindow(localHtml, title, baseDir, opts 
   const controlFile = `${dataDir()}/html-window.ctrl`;
   const dockStateFile = htmlDockStateFile();
   const appPath = `${binDir()}/HerdrPreview.app`;
+  const directUrl = typeof opts.url === "string" && opts.url ? opts.url : null;
   const isDocked = Boolean(opts.dock && opts.dock.width >= 120 && opts.dock.height >= 120);
 
   // Ultra-fast warm path via in-process TCP net.connect (< 2ms).
   const payload = JSON.stringify({
-    htmlPath: localHtml,
+    htmlPath: localHtml || undefined,
+    url: directUrl || undefined,
     title: title || undefined,
     baseDir: baseDir || undefined,
     remoteMachine: opts.remoteMachine || undefined,
@@ -1045,7 +1095,7 @@ export async function openHtmlInteractiveWindow(localHtml, title, baseDir, opts 
 
   const readyApp = await ensureHtmlRenderApp();
   const bin = readyApp ? `${readyApp}/Contents/MacOS/html-render` : await ensureHtmlRenderBin();
-  const args = ["--window", localHtml];
+  const args = directUrl ? ["--window", "--url", directUrl] : ["--window", localHtml];
   if (title) args.push("--title", title);
   if (baseDir) args.push("--base-dir", baseDir);
   if (opts.remoteMachine && opts.remoteRoot && hcBin) {
@@ -2019,48 +2069,142 @@ export async function openRemoteRequestFile(machine, path, extra = {}) {
 
 export async function openWeb(machine, url, cx, loadId = null) {
   try {
-    const lb = machine ? m.loopbackTarget(url) : null;
+    const lb = m.loopbackTarget(url);
     if (!lb) {
       finishLoad(loadId);
       await cx.open_url(url);
       return;
     }
-    updateLoad(loadId, `Forwarding :${lb.port}…`);
-    const target = await sshTarget(machine);
-    throwIfCancelled(loadId);
-    if (!target) {
+
+    // OAuth sign-in callbacks (redirect_uri=http://localhost:...) MUST open in the real system browser.
+    if (lb.auth) {
+      if (!machine) {
+        finishLoad(loadId);
+        await cx.open_url(url);
+        return;
+      }
+      updateLoad(loadId, `Forwarding :${lb.port}…`);
+      const target = await sshTarget(machine);
+      throwIfCancelled(loadId);
+      if (!target) {
+        finishLoad(loadId);
+        notify({
+          title: "Couldn't forward the link",
+          body: `${machine} has no ssh address in Herdr, so port ${lb.port} can't come to this Mac. Opened it anyway.`,
+          level: "error",
+        });
+        await cx.open_url(url);
+        return;
+      }
+      const r = await ensureForward({ machine, target, port: lb.port, host: lb.host, auth: true, allowRemap: false }, (ms) => cx.sleep(ms));
+      throwIfCancelled(loadId);
       finishLoad(loadId);
-      notify({
-        title: "Couldn't forward the link",
-        body: `${machine} has no ssh address in Herdr, so port ${lb.port} can't come to this Mac. Opened it anyway.`,
-        level: "error",
-      });
+      if (r.error) {
+        notify({ title: "Couldn't open the link", body: r.error, level: "error" });
+        return;
+      }
       await cx.open_url(url);
+      notify({
+        title: "Sign-in opened here",
+        body: `Port ${lb.port} on ${machine} comes to this Mac for ${m.AUTH_SECONDS / 60} minutes, so the sign-in can finish there.`,
+        level: "info",
+        timeout: 6000,
+      });
       return;
     }
-    const r = await ensureForward({ machine, target, port: lb.port, host: lb.host, auth: lb.auth }, (ms) => cx.sleep(ms));
-    throwIfCancelled(loadId);
+
+    // Direct localhost web app (BOTH local and remote): open in right-sidebar docked WebView!
+    let effectiveUrl = url;
+    let localPort = lb.port;
+    const remotePort = lb.port;
+    let remapped = false;
+
+    if (machine) {
+      updateLoad(loadId, `Forwarding :${lb.port}…`);
+      const target = await sshTarget(machine);
+      throwIfCancelled(loadId);
+      if (!target) {
+        finishLoad(loadId);
+        notify({
+          title: "Couldn't forward the link",
+          body: `${machine} has no ssh address in Herdr, so port ${lb.port} can't come to this Mac. Opened it anyway.`,
+          level: "error",
+        });
+        await cx.open_url(url);
+        return;
+      }
+      const r = await ensureForward(
+        { machine, target, port: lb.port, host: lb.host, auth: false, allowRemap: true },
+        (ms) => cx.sleep(ms),
+      );
+      throwIfCancelled(loadId);
+      if (r.error) {
+        finishLoad(loadId);
+        notify({ title: "Couldn't open the link", body: r.error, level: "error" });
+        return;
+      }
+      localPort = r.record.port;
+      remapped = localPort !== remotePort;
+      if (remapped) effectiveUrl = m.rewriteLoopbackUrl(url, localPort);
+    }
+
+    let displayHost = `localhost:${remotePort}`;
+    try {
+      const parsed = new URL(url);
+      const pathPart = parsed.pathname && parsed.pathname !== "/" ? parsed.pathname : "";
+      displayHost = `${parsed.hostname}:${remotePort}${pathPart}`;
+    } catch {}
+
+    const originBadge = machine ? `远端 · ${machine}` : "本地";
+    const liveTitle = remapped
+      ? `${displayHost} (→ :${localPort}) · ${originBadge}`
+      : `${displayHost} · ${originBadge}`;
+
+    const here = shared("layout");
+    const activeSpace = spaces().find((s) => s.active)?.id ?? null;
+    if (here && hasFilesPanelInLayout()) {
+      const reqId = makeJobId();
+      const root = layout();
+      const panelNode = findNode(root, "panel");
+      const curPx = Number(panelNode?.size?.px) || 0;
+      setShared(m.OPEN_WEB_KEY, {
+        id: reqId,
+        time: Date.now(),
+        layout: here,
+        space: activeSpace,
+        isLiveUrl: true,
+        url: effectiveUrl,
+        originalUrl: url,
+        name: displayHost,
+        title: liveTitle,
+        path: effectiveUrl,
+        localHtml: null,
+        baseDir: null,
+        remoteMachine: machine ?? null,
+        remoteRoot: null,
+        remotePort,
+        localPort,
+        remapped,
+      });
+      signalCodeReady();
+      run("layout.select", { stack: "panel-body", child: "files" });
+      run("layout.show", { id: "panel" });
+      if (curPx > 0 && curPx < 520) {
+        run("layout.resize", { id: "panel", px: 560 });
+      }
+      finishLoad(loadId);
+      return;
+    }
+
+    // Fallback when layout has no Files panel: open as floating always-on-top WebKit window
+    const openedLive = await openHtmlInteractiveWindow(null, liveTitle, null, {
+      url: effectiveUrl,
+      waitReady: true,
+      loadId,
+      sleep: cx?.sleep ? (ms) => cx.sleep(ms) : null,
+    }).catch(() => false);
     finishLoad(loadId);
-    if (r.error) {
-      notify({ title: "Couldn't open the link", body: r.error, level: "error" });
-      return;
-    }
-    await cx.open_url(url);
-    notify(
-      lb.auth
-        ? {
-            title: "Sign-in opened here",
-            body: `Port ${lb.port} on ${machine} comes to this Mac for ${m.AUTH_SECONDS / 60} minutes, so the sign-in can finish there.`,
-            level: "info",
-            timeout: 6000,
-          }
-        : {
-            title: `Opened :${lb.port} from ${machine}`,
-            body: `${r.reused ? "Using the forward that was already up. " : ""}The port stays forwarded while you use it, and stops after ${m.IDLE_MINUTES} minutes unused.`,
-            level: "info",
-            timeout: 5000,
-          },
-    );
+    if (!openedLive) await cx.open_url(effectiveUrl);
   } catch (e) {
     finishLoad(loadId);
     if (!e?.cancelled) throw e;

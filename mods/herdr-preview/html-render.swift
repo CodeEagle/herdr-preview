@@ -15,6 +15,7 @@ private func fail(_ message: String, code: Int32 = 1) -> Never {
 
 private struct CommonOpts {
     let htmlPath: String
+    let directUrl: String?
     let baseDir: String?
     let remoteMachine: String?
     let remoteRoot: String?
@@ -78,7 +79,7 @@ private func parseArgs() -> Mode {
             }
         }
         return .snapshot(
-            common: CommonOpts(htmlPath: htmlPath, baseDir: baseDir, remoteMachine: remoteMachine, remoteRoot: remoteRoot, hcBin: hcBin),
+            common: CommonOpts(htmlPath: htmlPath, directUrl: nil, baseDir: baseDir, remoteMachine: remoteMachine, remoteRoot: remoteRoot, hcBin: hcBin),
             outPng: outPng,
             width: width,
             maxHeight: maxHeight
@@ -86,7 +87,17 @@ private func parseArgs() -> Mode {
 
     case "--window":
         guard args.count >= 2 else { fail("Missing arguments for --window") }
-        let htmlPath = args[1]
+        var htmlPath = ""
+        var directUrl: String? = nil
+        var i = 1
+        if args[1] == "--url" {
+            guard args.count >= 3 else { fail("Missing URL after --url") }
+            directUrl = args[2]
+            i = 3
+        } else {
+            htmlPath = args[1]
+            i = 2
+        }
         var title: String? = nil
         var readyFile: String? = nil
         var pidFile: String? = nil
@@ -97,9 +108,11 @@ private func parseArgs() -> Mode {
         var dockRight: CGFloat = 8
         var dockBottom: CGFloat = 8
         var dockRadius: CGFloat = 11
-        var i = 2
         while i < args.count {
             switch args[i] {
+            case "--url":
+                guard i + 1 < args.count else { fail("Missing --url") }
+                directUrl = args[i + 1]; i += 2
             case "--title":
                 guard i + 1 < args.count else { fail("Missing --title") }
                 title = args[i + 1]; i += 2
@@ -150,7 +163,7 @@ private func parseArgs() -> Mode {
             ? DockSpec(width: dockW!, height: dockH!, rightInset: dockRight, bottomInset: dockBottom, visible: true, cornerRadius: dockRadius)
             : nil
         return .window(
-            common: CommonOpts(htmlPath: htmlPath, baseDir: baseDir, remoteMachine: remoteMachine, remoteRoot: remoteRoot, hcBin: hcBin),
+            common: CommonOpts(htmlPath: htmlPath, directUrl: directUrl, baseDir: baseDir, remoteMachine: remoteMachine, remoteRoot: remoteRoot, hcBin: hcBin),
             title: title,
             readyFile: readyFile,
             pidFile: pidFile,
@@ -170,6 +183,7 @@ private final class LocalHTTPServer {
     private let configLock = NSLock()
     var baseUrl: URL
     var htmlUrl: URL
+    var directUrl: URL?
     var remoteMachine: String?
     var remoteRoot: String?
     var hcBin: String?
@@ -183,7 +197,13 @@ private final class LocalHTTPServer {
     private var missCache = Set<String>()
 
     init(common: CommonOpts) {
-        self.htmlUrl = URL(fileURLWithPath: common.htmlPath).standardizedFileURL.resolvingSymlinksInPath()
+        if let u = common.directUrl, !u.isEmpty, let parsed = URL(string: u) {
+            self.directUrl = parsed
+        } else {
+            self.directUrl = nil
+        }
+        let pathStr = common.htmlPath.isEmpty ? "/dev/null" : common.htmlPath
+        self.htmlUrl = URL(fileURLWithPath: pathStr).standardizedFileURL.resolvingSymlinksInPath()
         if let dir = common.baseDir, !dir.isEmpty {
             self.baseUrl = URL(fileURLWithPath: dir, isDirectory: true).standardizedFileURL.resolvingSymlinksInPath()
         } else {
@@ -196,7 +216,13 @@ private final class LocalHTTPServer {
 
     func reconfigure(common: CommonOpts) {
         configLock.lock()
-        self.htmlUrl = URL(fileURLWithPath: common.htmlPath).standardizedFileURL.resolvingSymlinksInPath()
+        if let u = common.directUrl, !u.isEmpty, let parsed = URL(string: u) {
+            self.directUrl = parsed
+        } else {
+            self.directUrl = nil
+        }
+        let pathStr = common.htmlPath.isEmpty ? "/dev/null" : common.htmlPath
+        self.htmlUrl = URL(fileURLWithPath: pathStr).standardizedFileURL.resolvingSymlinksInPath()
         if let dir = common.baseDir, !dir.isEmpty {
             self.baseUrl = URL(fileURLWithPath: dir, isDirectory: true).standardizedFileURL.resolvingSymlinksInPath()
         } else {
@@ -211,8 +237,19 @@ private final class LocalHTTPServer {
         missLock.unlock()
     }
 
+    var isLiveUrl: Bool {
+        configLock.lock()
+        let live = (directUrl != nil)
+        configLock.unlock()
+        return live
+    }
+
     var entryURL: URL {
         configLock.lock()
+        if let du = directUrl {
+            configLock.unlock()
+            return du
+        }
         let bUrl = baseUrl
         let hUrl = htmlUrl
         configLock.unlock()
@@ -352,10 +389,16 @@ private final class LocalHTTPServer {
             let bodyStart = reqText.range(of: "\r\n\r\n")?.upperBound ?? reqText.range(of: "\n\n")?.upperBound
             let bodyText = bodyStart.map { String(reqText[$0...]) } ?? ""
             if let data = bodyText.data(using: .utf8),
-               let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-               let htmlPath = obj["htmlPath"] as? String, !htmlPath.isEmpty {
+               let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+                let htmlPath = (obj["htmlPath"] as? String) ?? ""
+                let directUrl = (obj["url"] as? String)
+                guard !htmlPath.isEmpty || (directUrl != nil && !directUrl!.isEmpty) else {
+                    sendResponse(fd, status: "400 Bad Request", contentType: "text/plain; charset=utf-8", body: Data("Bad payload".utf8), headOnly: false)
+                    return
+                }
                 let common = CommonOpts(
                     htmlPath: htmlPath,
+                    directUrl: directUrl,
                     baseDir: obj["baseDir"] as? String,
                     remoteMachine: obj["remoteMachine"] as? String,
                     remoteRoot: obj["remoteRoot"] as? String,
@@ -599,8 +642,10 @@ private final class SnapshotController: NSObject, NSApplicationDelegate, WKNavig
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        guard FileManager.default.isReadableFile(atPath: server.htmlUrl.path) else {
-            fail("HTML file is not readable: \(server.htmlUrl.path)")
+        if !server.isLiveUrl {
+            guard FileManager.default.isReadableFile(atPath: server.htmlUrl.path) else {
+                fail("HTML file is not readable: \(server.htmlUrl.path)")
+            }
         }
         guard server.start() else {
             fail("Failed to start local HTTP server")
@@ -814,6 +859,7 @@ private final class InteractiveController: NSObject, NSApplicationDelegate, NSWi
     var titleLabel: NSTextField?
     var zoomLabel: NSTextField?
     var sourceBtn: NSButton?
+    var folderBtn: NSButton?
     var pinBtn: NSButton?
     var dockBtn: NSButton?
     var alwaysOnTop = true
@@ -1085,8 +1131,10 @@ private final class InteractiveController: NSObject, NSApplicationDelegate, NSWi
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        guard FileManager.default.isReadableFile(atPath: server.htmlUrl.path) else {
-            fail("HTML file is not readable: \(server.htmlUrl.path)")
+        if !server.isLiveUrl {
+            guard FileManager.default.isReadableFile(atPath: server.htmlUrl.path) else {
+                fail("HTML file is not readable: \(server.htmlUrl.path)")
+            }
         }
         guard server.start() else {
             fail("Failed to start local HTTP server")
@@ -1190,8 +1238,11 @@ private final class InteractiveController: NSObject, NSApplicationDelegate, NSWi
         pinBtn.state = alwaysOnTop ? .on : .off
         self.pinBtn = pinBtn
         let srcBtn = makeButton("Source", tip: "Toggle HTML source view", action: #selector(toggleSource))
+        srcBtn.isHidden = server.isLiveUrl
         self.sourceBtn = srcBtn
         let folderBtn = makeButton("Folder", tip: "Open containing folder in Finder (⇧⌘R)", action: #selector(revealInFolder))
+        folderBtn.isHidden = server.isLiveUrl
+        self.folderBtn = folderBtn
         let browserBtn = makeButton("Browser ↗", tip: "Open live page in system browser", action: #selector(openInBrowser))
 
         for v in [backBtn, fwdBtn, reloadBtn, label, zoomOutBtn, zoomText, zoomInBtn, dockBtn, pinBtn, srcBtn, folderBtn, browserBtn] {
@@ -1298,7 +1349,9 @@ private final class InteractiveController: NSObject, NSApplicationDelegate, NSWi
         fitRefH = 0
         fitMeasureGen += 1
         sourceBtn?.title = "Source"
-        let displayTitle = title ?? server.htmlUrl.lastPathComponent
+        sourceBtn?.isHidden = server.isLiveUrl
+        folderBtn?.isHidden = server.isLiveUrl
+        let displayTitle = title ?? (server.isLiveUrl ? server.entryURL.absoluteString : server.htmlUrl.lastPathComponent)
         floatingWindow?.title = displayTitle
         floatingWindow?.level = alwaysOnTop ? .floating : .normal
         titleLabel?.stringValue = displayTitle
@@ -1607,11 +1660,12 @@ private final class InteractiveController: NSObject, NSApplicationDelegate, NSWi
     }
 
     @objc private func revealInFolder() {
+        guard !server.isLiveUrl else { return }
         NSWorkspace.shared.activateFileViewerSelecting([server.htmlUrl])
     }
 
     @objc private func openInBrowser() {
-        NSWorkspace.shared.open(server.entryURL)
+        NSWorkspace.shared.open(webView?.url ?? server.entryURL)
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
