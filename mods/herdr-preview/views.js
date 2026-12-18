@@ -203,16 +203,22 @@ export function viewer(ui) {
   const p = ui.props;
   const from = p.machine ?? "this Mac";
   const natural = p.w > 0 && p.h > 0 ? { w: p.w, h: p.h } : null;
+  const base =
+    natural ??
+    (ui.body && ui.body.width > 32 && ui.body.height > 32
+      ? { w: Math.round(ui.body.width - 16), h: Math.round(ui.body.height - 16) }
+      : null);
+  const scale = typeof ui.scale === "number" && Number.isFinite(ui.scale) ? ui.scale : 1;
+  const fitScale = typeof ui.fitScale === "number" && Number.isFinite(ui.fitScale) ? ui.fitScale : 1;
+  const pct = Math.max(1, Math.round(scale * 100));
   const setList = Array.isArray(p.set?.items) ? p.set.items : Array.isArray(p.set?.paths) ? p.set.paths : null;
   const set = setList && setList.length > 1 && Number.isInteger(p.set?.at) ? { total: setList.length, at: p.set.at } : null;
 
-  let pic = image(p.file);
-  if (ui.fit) {
-    const room = ui.body ? fit(natural?.w ?? 0, natural?.h ?? 0, ui.body.width - 16, ui.body.height - 16) : null;
-    pic = room && natural ? pic.w(room.w).h(room.h) : pic.size_full();
-  } else if (natural) {
-    pic = pic.w(natural.w).h(natural.h);
-  }
+  const dispW = base ? Math.max(16, Math.round(base.w * scale)) : null;
+  const dispH = base ? Math.max(16, Math.round(base.h * scale)) : null;
+  const pic = dispW && dispH ? image(p.file).w(dispW).h(dispH).flex_none() : image(p.file).size_full();
+  const canvasW = dispW ? Math.max(dispW + 16, Math.floor(ui.body?.width ?? 0)) : null;
+  const canvasH = dispH ? Math.max(dispH + 16, Math.floor(ui.body?.height ?? 0)) : null;
 
   const bar = h_flex()
     .id("ro-bar")
@@ -251,14 +257,32 @@ export function viewer(ui) {
         .child(button(t, "ro-prev", "prev", "Previous image (←, or mouse back)", (cx) => ui.act.step(-1, cx)))
         .child(button(t, "ro-next", "next", "Next image (→, or mouse forward)", (cx) => ui.act.step(1, cx))),
     )
+    .child(button(t, "ro-zoom-out", null, "Zoom out (− or pinch)", (cx) => ui.act.zoomBy(0.8, cx), "−"))
+    .child(
+      button(
+        t,
+        "ro-zoom-pct",
+        null,
+        ui.fit
+          ? fitScale >= 0.95
+            ? "Zoom to 200% (or double-click)"
+            : "Actual size 1:1 (or press 1)"
+          : "Fit to window (0 / F / Space)",
+        (cx) => ui.act.toggleFit(cx),
+        `${pct}%`,
+        !ui.fit,
+      ),
+    )
+    .child(button(t, "ro-zoom-in", null, "Zoom in (+ or pinch)", (cx) => ui.act.zoomBy(1.25, cx), "+"))
     .child(
       button(
         t,
         "ro-fit",
-        ui.fit ? null : "fit",
-        ui.fit ? "Actual size (1:1)" : "Fit to window",
-        (cx) => ui.act.toggleFit(cx),
-        ui.fit ? "1:1" : null,
+        "fit",
+        ui.fit ? "Fitted to window (click for 1:1 / zoom)" : "Fit to window (0 / F)",
+        (cx) => (ui.fit ? ui.act.toggleFit(cx) : ui.act.fitToWindow(cx)),
+        null,
+        ui.fit,
       ),
     )
     .child(button(t, "ro-copy", "copy", "Copy image", (cx) => ui.act.copy(cx)))
@@ -278,22 +302,41 @@ export function viewer(ui) {
     .child(button(t, "ro-open", "external", "Open in default app", (cx) => ui.act.openApp(cx)))
     .child(button(t, "ro-close", "x", `Close (${ui.closeHint ?? "Esc"})`, (cx) => ui.act.close(cx)));
 
+  const innerPic = h_flex()
+    .id("ro-pic")
+    .when(Boolean(canvasW && canvasH), (el) => el.w(canvasW).h(canvasH).flex_none())
+    .when(!canvasW || !canvasH, (el) => el.size_full())
+    .p(8)
+    .items_center()
+    .justify_center()
+    .child(pic);
+
   const body = div()
     .id("ro-body")
     .flex_1()
     .min_h(0)
     .w_full()
+    .relative()
+    .overflow_hidden()
     .bg(t.canvas ?? t.background)
-    .when(!ui.fit, (el) => el.overflow_scroll())
     .on_size_change((size, cx) => ui.act.size(size, cx))
+    .on_pinch((e, cx) => ui.act.pinch(e, cx))
+    .on_scroll_wheel((e, cx) => ui.act.wheel(e, cx))
     .child(
-      h_flex()
-        .id("ro-pic")
-        .when(ui.fit, (el) => el.size_full())
-        .p(8)
-        .items_center()
-        .justify_center()
-        .child(pic),
+      stop(
+        div()
+          .id("ro-scroll")
+          .absolute()
+          .inset_0()
+          .overflow_scroll()
+          .on_click((e, cx) => {
+            if (e.click_count === 2) {
+              cx.stop_propagation();
+              ui.act.toggleFit(cx);
+            }
+          })
+          .child(innerPic),
+      ),
     );
 
   return sideButtons(

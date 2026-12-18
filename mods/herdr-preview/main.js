@@ -176,6 +176,8 @@ export default class HerdrPreview extends View {
     if (this.role === "viewer" || this.role === "markdown" || this.role === "html" || this.role === "code") {
       const p = props() ?? {};
       this.fit = true;
+      this.zoom = null;
+      this.lastFile = p.file ?? null;
       this.wrap = false;
       this.body = null;
       this.note = null;
@@ -977,6 +979,35 @@ export default class HerdrPreview extends View {
     }
   }
 
+  imageBaseSize(p = props() ?? {}) {
+    if (p.w > 0 && p.h > 0) return { w: p.w, h: p.h };
+    if (this.body && this.body.width > 32 && this.body.height > 32) {
+      return { w: Math.round(this.body.width - 16), h: Math.round(this.body.height - 16) };
+    }
+    return null;
+  }
+
+  fitImageScale(p = props() ?? {}) {
+    const base = this.imageBaseSize(p);
+    if (!base || !this.body) return 1;
+    const availW = Math.max(40, this.body.width - 16);
+    const availH = Math.max(40, this.body.height - 16);
+    const room = m.fit(base.w, base.h, availW, availH);
+    return room && base.w > 0 ? room.w / base.w : 1;
+  }
+
+  currentImageScale(p = props() ?? {}) {
+    if (typeof this.zoom === "number" && Number.isFinite(this.zoom)) return this.zoom;
+    return this.fit ? this.fitImageScale(p) : 1;
+  }
+
+  setImageZoom(next, cx) {
+    const clamped = Math.max(0.1, Math.min(8.0, next));
+    this.zoom = clamped;
+    this.fit = false;
+    cx.notify();
+  }
+
   viewerActs() {
     const p = props() ?? {};
     return {
@@ -987,8 +1018,51 @@ export default class HerdrPreview extends View {
         }
       },
       toggleFit: (cx) => {
+        if (this.role === "viewer") {
+          const fitScale = this.fitImageScale(p);
+          if (this.fit) {
+            // If image is already at ~100% in Fit mode, jump to 200% so clicking 1:1/zoom visibly enlarges;
+            // otherwise jump to true 1:1 (100% natural pixel size).
+            this.zoom = fitScale >= 0.95 ? 2.0 : 1.0;
+            this.fit = false;
+          } else {
+            this.zoom = null;
+            this.fit = true;
+          }
+          cx.notify();
+          return;
+        }
         this.fit = !this.fit;
         cx.notify();
+      },
+      fitToWindow: (cx) => {
+        this.zoom = null;
+        this.fit = true;
+        cx.notify();
+      },
+      zoomBy: (factor, cx) => {
+        if (this.role !== "viewer") return;
+        this.setImageZoom(this.currentImageScale(p) * factor, cx);
+      },
+      setZoom: (scale, cx) => {
+        if (this.role !== "viewer") return;
+        this.setImageZoom(scale, cx);
+      },
+      pinch: (e, cx) => {
+        if (this.role !== "viewer") return;
+        if (!Number.isFinite(e?.delta) || e.delta === 0) return;
+        cx.stop_propagation();
+        const cur = this.currentImageScale(p);
+        this.setImageZoom(cur * Math.exp(e.delta * 1.35), cx);
+      },
+      wheel: (e, cx) => {
+        if (this.role !== "viewer") return;
+        if (!e?.modifiers?.platform && !e?.modifiers?.control) return;
+        const dy = Number(e?.delta?.y) || 0;
+        if (!dy) return;
+        cx.stop_propagation();
+        const cur = this.currentImageScale(p);
+        this.setImageZoom(cur * Math.exp(-dy * 0.004), cx);
       },
       toggleWrap: (cx) => {
         this.wrap = !this.wrap;
@@ -1157,7 +1231,25 @@ export default class HerdrPreview extends View {
           this.dismissOverlay();
         } else if (this.role === "viewer" && (e.key === "left" || e.key === "right")) {
           this.viewerActs().step(e.key === "left" ? -1 : 1, cx);
-        } else if ((this.role === "viewer" || (this.role === "html" && this.mode === "preview")) && (e.key === "space" || e.key === "f")) {
+        } else if (this.role === "viewer" && (e.key === "=" || e.key === "+" || e.keystroke === "cmd-=" || e.keystroke === "cmd-+")) {
+          cx.stop_propagation();
+          this.viewerActs().zoomBy(1.25, cx);
+        } else if (this.role === "viewer" && (e.key === "-" || e.keystroke === "cmd--")) {
+          cx.stop_propagation();
+          this.viewerActs().zoomBy(0.8, cx);
+        } else if (this.role === "viewer" && (e.key === "0" || e.keystroke === "cmd-0")) {
+          cx.stop_propagation();
+          this.viewerActs().fitToWindow(cx);
+        } else if (this.role === "viewer" && e.key === "1") {
+          cx.stop_propagation();
+          this.viewerActs().setZoom(1.0, cx);
+        } else if (this.role === "viewer" && e.key === "2") {
+          cx.stop_propagation();
+          this.viewerActs().setZoom(2.0, cx);
+        } else if (this.role === "viewer" && (e.key === "space" || e.key === "f")) {
+          cx.stop_propagation();
+          this.viewerActs().toggleFit(cx);
+        } else if (this.role === "html" && this.mode === "preview" && (e.key === "space" || e.key === "f")) {
           this.fit = !this.fit;
           cx.notify();
         }
@@ -1201,9 +1293,17 @@ export default class HerdrPreview extends View {
     const closeHint = closeShortcutHint();
 
     if (this.role === "viewer") {
+      const p = props() ?? {};
+      if (p.file && p.file !== this.lastFile) {
+        this.lastFile = p.file;
+        this.zoom = null;
+        this.fit = true;
+      }
       return views.viewer({
-        props: props() ?? {},
+        props: p,
         fit: this.fit,
+        scale: this.currentImageScale(p),
+        fitScale: this.fitImageScale(p),
         body: this.body,
         note: this.note,
         handle: this.handle,
