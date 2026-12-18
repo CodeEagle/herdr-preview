@@ -679,6 +679,20 @@ private final class SnapshotController: NSObject, NSApplicationDelegate, WKNavig
 
 // MARK: - Live Interactive WKWebView Window with Toolbar
 
+private final class PreviewWindow: NSWindow {
+    override func keyDown(with event: NSEvent) {
+        // Swallow unhandled keys that bubble out of WKWebView so AppKit does not NSBeep().
+    }
+
+    override func doCommand(by selector: Selector) {
+        // Swallow unhandled key commands bubbled from WKWebView without NSBeep().
+    }
+
+    override func noResponder(for eventSelector: Selector) {
+        // Suppress NSBeep() when no responder claims a bubbled key event.
+    }
+}
+
 private final class InteractiveController: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate {
     let server: LocalHTTPServer
     var customTitle: String?
@@ -781,7 +795,7 @@ private final class InteractiveController: NSObject, NSApplicationDelegate, NSWi
         let winW: CGFloat = 1120
         let winH: CGFloat = 760
         let barH: CGFloat = 38
-        let win = NSWindow(
+        let win = PreviewWindow(
             contentRect: NSRect(x: 0, y: 0, width: winW, height: winH),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
