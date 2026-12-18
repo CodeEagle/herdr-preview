@@ -45,6 +45,7 @@ if [[ "$(uname -s)" == "Darwin" ]] && command -v swiftc >/dev/null 2>&1; then
   mkdir -p "$APP_DIR/MacOS"
   rm -f "$APP_DIR/MacOS/html-render"
   cp "$DATA_DIR/bin/html-render" "$APP_DIR/MacOS/html-render"
+  /usr/bin/codesign --force --sign - "$DATA_DIR/bin/HerdrPreview.app" >/dev/null 2>&1 || true
   cat > "$APP_DIR/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
