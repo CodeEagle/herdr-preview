@@ -1,0 +1,5 @@
+.DS_Store
+*.log
+mods/herdr-preview/gpui-kit.d.ts
+mods/herdr-preview/jsconfig.json
+node_modules/

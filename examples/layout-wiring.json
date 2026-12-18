@@ -1,0 +1,29 @@
+{
+  "_comment": "Snippet showing how to wire herdr-preview into a personal cloned layout (do NOT place under layouts/ in a mod repo).",
+  "terminal_menu": "herdr-preview",
+  "link_handlers": [
+    "herdr-preview"
+  ],
+  "floating": [
+    {
+      "id": "herdr-preview",
+      "edge": "bottom",
+      "align": "center",
+      "margin": 12,
+      "content": {
+        "mod": "herdr-preview"
+      }
+    }
+  ],
+  "panel_body_files_block": {
+    "id": "files",
+    "type": "block",
+    "content": {
+      "mod": "herdr-preview",
+      "props": {
+        "bare": true,
+        "view": "files"
+      }
+    }
+  }
+}

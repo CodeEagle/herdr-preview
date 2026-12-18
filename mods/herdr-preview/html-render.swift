@@ -1,0 +1,1126 @@
+// Licensed under the Apache License, Version 2.0.
+// Native zero-dependency WebKit HTML renderer & live interactive viewer for herdr-preview.
+// Includes an ephemeral 127.0.0.1 HTTP server (with optional on-demand remote asset proxy via `hc`)
+// so ES modules, fetch(), Canvas/rAF, WebGL, WASM, and relative paths work identically to a browser.
+
+import Cocoa
+import Darwin
+import WebKit
+
+private func fail(_ message: String, code: Int32 = 1) -> Never {
+    FileHandle.standardError.write(Data((message + "\n").utf8))
+    _exit(code)
+}
+
+private struct CommonOpts {
+    let htmlPath: String
+    let baseDir: String?
+    let remoteMachine: String?
+    let remoteRoot: String?
+    let hcBin: String?
+}
+
+private enum Mode {
+    case snapshot(common: CommonOpts, outPng: String, width: CGFloat, maxHeight: CGFloat)
+    case window(common: CommonOpts, title: String?, readyFile: String?, pidFile: String?, controlFile: String?)
+}
+
+private func parseArgs() -> Mode {
+    let args = Array(CommandLine.arguments.dropFirst())
+    guard let first = args.first else {
+        fail("Usage:\n  html-render --snapshot <htmlFile> <outPng> [--width 960] [--max-height 6000] [--base-dir <dir>] [--remote-machine <m> --remote-root <r> --hc-bin <p>]\n  html-render --window <htmlFile> [--title <name>] [--base-dir <dir>] [--ready-file <p>] [--pid-file <p>] [--remote-machine <m> --remote-root <r> --hc-bin <p>]")
+    }
+    var baseDir: String? = nil
+    var remoteMachine: String? = nil
+    var remoteRoot: String? = nil
+    var hcBin: String? = nil
+
+    switch first {
+    case "--snapshot":
+        guard args.count >= 3 else { fail("Missing arguments for --snapshot") }
+        let htmlPath = args[1]
+        let outPng = args[2]
+        var width: CGFloat = 960
+        var maxHeight: CGFloat = 6000
+        var i = 3
+        while i < args.count {
+            switch args[i] {
+            case "--width":
+                guard i + 1 < args.count, let v = Double(args[i + 1]), v >= 120, v <= 4096 else { fail("Invalid --width") }
+                width = CGFloat(v); i += 2
+            case "--max-height":
+                guard i + 1 < args.count, let v = Double(args[i + 1]), v >= 120, v <= 20000 else { fail("Invalid --max-height") }
+                maxHeight = CGFloat(v); i += 2
+            case "--base-dir":
+                guard i + 1 < args.count else { fail("Missing --base-dir") }
+                baseDir = args[i + 1]; i += 2
+            case "--remote-machine":
+                guard i + 1 < args.count else { fail("Missing --remote-machine") }
+                remoteMachine = args[i + 1]; i += 2
+            case "--remote-root":
+                guard i + 1 < args.count else { fail("Missing --remote-root") }
+                remoteRoot = args[i + 1]; i += 2
+            case "--hc-bin":
+                guard i + 1 < args.count else { fail("Missing --hc-bin") }
+                hcBin = args[i + 1]; i += 2
+            default:
+                fail("Unknown option: \(args[i])")
+            }
+        }
+        return .snapshot(
+            common: CommonOpts(htmlPath: htmlPath, baseDir: baseDir, remoteMachine: remoteMachine, remoteRoot: remoteRoot, hcBin: hcBin),
+            outPng: outPng,
+            width: width,
+            maxHeight: maxHeight
+        )
+
+    case "--window":
+        guard args.count >= 2 else { fail("Missing arguments for --window") }
+        let htmlPath = args[1]
+        var title: String? = nil
+        var readyFile: String? = nil
+        var pidFile: String? = nil
+        var controlFile: String? = nil
+        var i = 2
+        while i < args.count {
+            switch args[i] {
+            case "--title":
+                guard i + 1 < args.count else { fail("Missing --title") }
+                title = args[i + 1]; i += 2
+            case "--base-dir":
+                guard i + 1 < args.count else { fail("Missing --base-dir") }
+                baseDir = args[i + 1]; i += 2
+            case "--ready-file":
+                guard i + 1 < args.count else { fail("Missing --ready-file") }
+                readyFile = args[i + 1]; i += 2
+            case "--pid-file":
+                guard i + 1 < args.count else { fail("Missing --pid-file") }
+                pidFile = args[i + 1]; i += 2
+            case "--control-file":
+                guard i + 1 < args.count else { fail("Missing --control-file") }
+                controlFile = args[i + 1]; i += 2
+            case "--remote-machine":
+                guard i + 1 < args.count else { fail("Missing --remote-machine") }
+                remoteMachine = args[i + 1]; i += 2
+            case "--remote-root":
+                guard i + 1 < args.count else { fail("Missing --remote-root") }
+                remoteRoot = args[i + 1]; i += 2
+            case "--hc-bin":
+                guard i + 1 < args.count else { fail("Missing --hc-bin") }
+                hcBin = args[i + 1]; i += 2
+            default:
+                fail("Unknown option: \(args[i])")
+            }
+        }
+        return .window(
+            common: CommonOpts(htmlPath: htmlPath, baseDir: baseDir, remoteMachine: remoteMachine, remoteRoot: remoteRoot, hcBin: hcBin),
+            title: title,
+            readyFile: readyFile,
+            pidFile: pidFile,
+            controlFile: controlFile
+        )
+
+    default:
+        fail("Unknown mode: \(first)")
+    }
+}
+
+// MARK: - Ephemeral 127.0.0.1 HTTP Server with optional on-demand remote asset proxy
+
+private final class LocalHTTPServer {
+    private let configLock = NSLock()
+    var baseUrl: URL
+    var htmlUrl: URL
+    var remoteMachine: String?
+    var remoteRoot: String?
+    var hcBin: String?
+    var onOpenRequest: ((CommonOpts, String?) -> Void)?
+    private(set) var port: UInt16 = 0
+    private var listenFd: Int32 = -1
+    private var stopped = false
+    private let queue = DispatchQueue(label: "herdr-preview.http", attributes: .concurrent)
+    private let missLock = NSLock()
+    private var missCache = Set<String>()
+
+    init(common: CommonOpts) {
+        self.htmlUrl = URL(fileURLWithPath: common.htmlPath).standardizedFileURL.resolvingSymlinksInPath()
+        if let dir = common.baseDir, !dir.isEmpty {
+            self.baseUrl = URL(fileURLWithPath: dir, isDirectory: true).standardizedFileURL.resolvingSymlinksInPath()
+        } else {
+            self.baseUrl = self.htmlUrl.deletingLastPathComponent()
+        }
+        self.remoteMachine = common.remoteMachine?.isEmpty == false ? common.remoteMachine : nil
+        self.remoteRoot = common.remoteRoot?.isEmpty == false ? common.remoteRoot : nil
+        self.hcBin = common.hcBin?.isEmpty == false ? common.hcBin : nil
+    }
+
+    func reconfigure(common: CommonOpts) {
+        configLock.lock()
+        self.htmlUrl = URL(fileURLWithPath: common.htmlPath).standardizedFileURL.resolvingSymlinksInPath()
+        if let dir = common.baseDir, !dir.isEmpty {
+            self.baseUrl = URL(fileURLWithPath: dir, isDirectory: true).standardizedFileURL.resolvingSymlinksInPath()
+        } else {
+            self.baseUrl = self.htmlUrl.deletingLastPathComponent()
+        }
+        self.remoteMachine = common.remoteMachine?.isEmpty == false ? common.remoteMachine : nil
+        self.remoteRoot = common.remoteRoot?.isEmpty == false ? common.remoteRoot : nil
+        self.hcBin = common.hcBin?.isEmpty == false ? common.hcBin : nil
+        configLock.unlock()
+        missLock.lock()
+        missCache.removeAll()
+        missLock.unlock()
+    }
+
+    var entryURL: URL {
+        configLock.lock()
+        let bUrl = baseUrl
+        let hUrl = htmlUrl
+        configLock.unlock()
+        let basePath = bUrl.path.hasSuffix("/") ? bUrl.path : bUrl.path + "/"
+        let rel: String
+        if hUrl.path.hasPrefix(basePath) {
+            rel = String(hUrl.path.dropFirst(basePath.count))
+        } else {
+            rel = hUrl.lastPathComponent
+        }
+        let encoded = rel.split(separator: "/").map {
+            String($0).addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? String($0)
+        }.joined(separator: "/")
+        return URL(string: "http://127.0.0.1:\(port)/\(encoded)")!
+    }
+
+    func start() -> Bool {
+        signal(SIGPIPE, SIG_IGN)
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return false }
+        var yes: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = 0
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+
+        let bindRes = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bindRes == 0 else {
+            Darwin.close(fd)
+            return false
+        }
+        guard Darwin.listen(fd, 64) == 0 else {
+            Darwin.close(fd)
+            return false
+        }
+
+        var bound = sockaddr_in()
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let nameRes = withUnsafeMutablePointer(to: &bound) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.getsockname(fd, $0, &len)
+            }
+        }
+        guard nameRes == 0 else {
+            Darwin.close(fd)
+            return false
+        }
+        self.port = UInt16(bigEndian: bound.sin_port)
+        self.listenFd = fd
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            self?.acceptLoop()
+        }
+        return true
+    }
+
+    func stop() {
+        stopped = true
+        if listenFd >= 0 {
+            Darwin.close(listenFd)
+            listenFd = -1
+        }
+    }
+
+    private func acceptLoop() {
+        while !stopped && listenFd >= 0 {
+            var clientAddr = sockaddr_in()
+            var clientLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let clientFd = withUnsafeMutablePointer(to: &clientAddr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.accept(listenFd, $0, &clientLen)
+                }
+            }
+            if clientFd < 0 {
+                if stopped { break }
+                continue
+            }
+            queue.async { [weak self] in
+                self?.handleClient(clientFd)
+            }
+        }
+    }
+
+    private func handleClient(_ fd: Int32) {
+        defer { Darwin.close(fd) }
+        var tv = timeval(tv_sec: 5, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+        var buf = [UInt8](repeating: 0, count: 16384)
+        var raw = Data()
+        var headerEnd: Int? = nil
+        var contentLength = 0
+        while raw.count < 65536 {
+            let n = Darwin.read(fd, &buf, buf.count)
+            if n <= 0 { break }
+            raw.append(contentsOf: buf[0..<n])
+            if headerEnd == nil {
+                if let range = raw.range(of: Data("\r\n\r\n".utf8)) {
+                    headerEnd = range.upperBound
+                    let hdr = String(decoding: raw[0..<range.lowerBound], as: UTF8.self)
+                    for line in hdr.split(separator: "\r\n") {
+                        let lower = line.lowercased()
+                        if lower.hasPrefix("content-length:") {
+                            contentLength = Int(lower.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)) ?? 0
+                        }
+                    }
+                } else if let range = raw.range(of: Data("\n\n".utf8)) {
+                    headerEnd = range.upperBound
+                }
+            }
+            if let end = headerEnd, raw.count >= end + contentLength { break }
+        }
+        guard !raw.isEmpty else { return }
+        let reqText = String(decoding: raw, as: UTF8.self)
+        guard let firstLine = reqText.split(separator: "\r\n", maxSplits: 1).first ?? reqText.split(separator: "\n", maxSplits: 1).first else {
+            return
+        }
+        let parts = firstLine.split(separator: " ")
+        guard parts.count >= 2 else { return }
+        let method = String(parts[0]).uppercased()
+        guard method == "GET" || method == "HEAD" || method == "POST" else {
+            sendResponse(fd, status: "405 Method Not Allowed", contentType: "text/plain; charset=utf-8", body: Data("Method Not Allowed".utf8), headOnly: false)
+            return
+        }
+        let rawTarget = String(parts[1])
+        let pathOnly = rawTarget.split(separator: "?", maxSplits: 1).first.map(String.init) ?? "/"
+
+        // Control endpoint to hot-swap an HTML page in the already-warm WKWebView (< 30ms!).
+        if method == "POST" && pathOnly == "/__herdr_open__" {
+            let bodyStart = reqText.range(of: "\r\n\r\n")?.upperBound ?? reqText.range(of: "\n\n")?.upperBound
+            let bodyText = bodyStart.map { String(reqText[$0...]) } ?? ""
+            if let data = bodyText.data(using: .utf8),
+               let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+               let htmlPath = obj["htmlPath"] as? String, !htmlPath.isEmpty {
+                let common = CommonOpts(
+                    htmlPath: htmlPath,
+                    baseDir: obj["baseDir"] as? String,
+                    remoteMachine: obj["remoteMachine"] as? String,
+                    remoteRoot: obj["remoteRoot"] as? String,
+                    hcBin: obj["hcBin"] as? String
+                )
+                let title = obj["title"] as? String
+                onOpenRequest?(common, title)
+                sendResponse(fd, status: "200 OK", contentType: "application/json", body: Data("{\"ok\":true}".utf8), headOnly: false)
+            } else {
+                sendResponse(fd, status: "400 Bad Request", contentType: "text/plain; charset=utf-8", body: Data("Bad payload".utf8), headOnly: false)
+            }
+            return
+        }
+
+        if pathOnly == "/__herdr_source__" {
+            let html = (try? String(contentsOf: htmlUrl, encoding: .utf8)) ?? ""
+            let escaped = html
+                .replacingOccurrences(of: "&", with: "&amp;")
+                .replacingOccurrences(of: "<", with: "&lt;")
+                .replacingOccurrences(of: ">", with: "&gt;")
+            let page = """
+            <!doctype html><html><head><meta charset="utf-8"><style>
+            :root{color-scheme:light dark}
+            body{margin:0;padding:16px 20px;font:13px/1.55 ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;background:#111318;color:#e5e7eb}
+            @media(prefers-color-scheme:light){body{background:#fafafa;color:#111827}}
+            pre{margin:0;white-space:pre-wrap;word-break:break-word;tab-size:2}
+            </style></head><body><pre>\(escaped)</pre></body></html>
+            """
+            sendResponse(fd, status: "200 OK", contentType: "text/html; charset=utf-8", body: Data(page.utf8), headOnly: method == "HEAD")
+            return
+        }
+
+        let decoded = pathOnly.removingPercentEncoding ?? pathOnly
+        let cleanParts = decoded.split(separator: "/").reduce(into: [String]()) { acc, seg in
+            let s = String(seg)
+            if s.isEmpty || s == "." { return }
+            if s == ".." { if !acc.isEmpty { acc.removeLast() }; return }
+            acc.append(s)
+        }
+        let relPath = cleanParts.joined(separator: "/")
+
+        var candidate = relPath.isEmpty ? htmlUrl : baseUrl.appendingPathComponent(relPath).standardizedFileURL
+        let basePrefix = baseUrl.path.hasSuffix("/") ? baseUrl.path : baseUrl.path + "/"
+        if candidate.path != htmlUrl.path && !candidate.path.hasPrefix(basePrefix) && candidate.path != baseUrl.path {
+            sendResponse(fd, status: "403 Forbidden", contentType: "text/plain; charset=utf-8", body: Data("Forbidden".utf8), headOnly: method == "HEAD")
+            return
+        }
+
+        var isDir: ObjCBool = false
+        if FileManager.default.fileExists(atPath: candidate.path, isDirectory: &isDir), isDir.boolValue {
+            candidate = candidate.appendingPathComponent("index.html")
+        }
+
+        if !FileManager.default.isReadableFile(atPath: candidate.path), !relPath.isEmpty {
+            _ = fetchRemoteAssetOnDemand(relPath: relPath, localDest: candidate)
+        }
+
+        guard let data = try? Data(contentsOf: candidate) else {
+            sendResponse(fd, status: "404 Not Found", contentType: "text/plain; charset=utf-8", body: Data("Not Found".utf8), headOnly: method == "HEAD")
+            return
+        }
+        let mime = mimeType(for: candidate.pathExtension.lowercased())
+        sendResponse(fd, status: "200 OK", contentType: mime, body: data, headOnly: method == "HEAD")
+    }
+
+    private func fetchRemoteAssetOnDemand(relPath: String, localDest: URL) -> Bool {
+        guard let machine = remoteMachine, let root = remoteRoot else { return false }
+        missLock.lock()
+        if missCache.contains(relPath) {
+            missLock.unlock()
+            return false
+        }
+        missLock.unlock()
+
+        let hc = hcBin ?? (NSHomeDirectory() + "/.local/bin/hc")
+        guard FileManager.default.isExecutableFile(atPath: hc) else { return false }
+        let remotePath = (root.hasSuffix("/") ? String(root.dropLast()) : root) + "/" + relPath
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: hc)
+        proc.arguments = [
+            "exec", "--on", machine, "--timeout", "10", "--",
+            "/bin/sh", "-c", "[ -f \"$1\" ] && [ -r \"$1\" ] && [ \"$(wc -c <\"$1\")\" -le 26214400 ] && exec cat <\"$1\"",
+            "sh", remotePath,
+        ]
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+        do {
+            try proc.run()
+        } catch {
+            return false
+        }
+        let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+        proc.waitUntilExit()
+        if proc.terminationStatus != 0 {
+            missLock.lock()
+            missCache.insert(relPath)
+            missLock.unlock()
+            return false
+        }
+        do {
+            try FileManager.default.createDirectory(at: localDest.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try data.write(to: localDest, options: .atomic)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    private func sendResponse(_ fd: Int32, status: String, contentType: String, body: Data, headOnly: Bool) {
+        let header = "HTTP/1.1 \(status)\r\nContent-Type: \(contentType)\r\nContent-Length: \(body.count)\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+        writeAll(fd, Data(header.utf8))
+        if !headOnly && !body.isEmpty {
+            writeAll(fd, body)
+        }
+    }
+
+    private func writeAll(_ fd: Int32, _ data: Data) {
+        data.withUnsafeBytes { raw in
+            guard let ptr = raw.baseAddress else { return }
+            var sent = 0
+            while sent < data.count {
+                let w = Darwin.write(fd, ptr.advanced(by: sent), data.count - sent)
+                if w <= 0 { break }
+                sent += w
+            }
+        }
+    }
+
+    private func mimeType(for ext: String) -> String {
+        switch ext {
+        case "html", "htm": return "text/html; charset=utf-8"
+        case "js", "mjs", "cjs": return "application/javascript; charset=utf-8"
+        case "css": return "text/css; charset=utf-8"
+        case "json", "map": return "application/json; charset=utf-8"
+        case "svg": return "image/svg+xml"
+        case "png": return "image/png"
+        case "jpg", "jpeg": return "image/jpeg"
+        case "gif": return "image/gif"
+        case "webp": return "image/webp"
+        case "bmp": return "image/bmp"
+        case "ico": return "image/x-icon"
+        case "wasm": return "application/wasm"
+        case "woff": return "font/woff"
+        case "woff2": return "font/woff2"
+        case "ttf": return "font/ttf"
+        case "otf": return "font/otf"
+        case "mp3": return "audio/mpeg"
+        case "wav": return "audio/wav"
+        case "ogg": return "audio/ogg"
+        case "mp4": return "video/mp4"
+        case "webm": return "video/webm"
+        case "xml": return "application/xml; charset=utf-8"
+        case "csv": return "text/csv; charset=utf-8"
+        case "md", "markdown", "txt": return "text/plain; charset=utf-8"
+        default: return "application/octet-stream"
+        }
+    }
+}
+
+// MARK: - Offscreen Snapshot Controller (with rAF pump so Canvas/animations render properly)
+
+private let snapshotRafShimJS = """
+(function() {
+  var origRAF = window.requestAnimationFrame ? window.requestAnimationFrame.bind(window) : null;
+  var origCAF = window.cancelAnimationFrame ? window.cancelAnimationFrame.bind(window) : null;
+  var nextId = 1;
+  var active = new Map();
+  window.requestAnimationFrame = function(cb) {
+    var id = nextId++;
+    var entry = { done: false, rafId: null, timerId: null };
+    active.set(id, entry);
+    var run = function(ts) {
+      if (entry.done) return;
+      entry.done = true;
+      active.delete(id);
+      if (entry.timerId !== null) clearTimeout(entry.timerId);
+      if (entry.rafId !== null && origCAF) origCAF(entry.rafId);
+      try { cb(typeof ts === "number" ? ts : performance.now()); } catch (e) {}
+    };
+    if (origRAF) entry.rafId = origRAF(run);
+    entry.timerId = setTimeout(function() { run(performance.now()); }, 16);
+    return id;
+  };
+  window.cancelAnimationFrame = function(id) {
+    var entry = active.get(id);
+    if (!entry) return;
+    entry.done = true;
+    active.delete(id);
+    if (entry.timerId !== null) clearTimeout(entry.timerId);
+    if (entry.rafId !== null && origCAF) origCAF(entry.rafId);
+  };
+})();
+"""
+
+private final class SnapshotController: NSObject, NSApplicationDelegate, WKNavigationDelegate {
+    let server: LocalHTTPServer
+    let outUrl: URL
+    let width: CGFloat
+    let maxHeight: CGFloat
+    var hostWindow: NSWindow?
+    var webView: WKWebView?
+    var finished = false
+
+    init(common: CommonOpts, outPng: String, width: CGFloat, maxHeight: CGFloat) {
+        self.server = LocalHTTPServer(common: common)
+        self.outUrl = URL(fileURLWithPath: outPng).standardizedFileURL
+        self.width = width
+        self.maxHeight = maxHeight
+        super.init()
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        guard FileManager.default.isReadableFile(atPath: server.htmlUrl.path) else {
+            fail("HTML file is not readable: \(server.htmlUrl.path)")
+        }
+        guard server.start() else {
+            fail("Failed to start local HTTP server")
+        }
+
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 9.0) {
+            FileHandle.standardError.write(Data("Snapshot timed out after 9s\n".utf8))
+            _exit(2)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 7.0) { [weak self] in
+            guard let self = self, !self.finished else { return }
+            self.captureNow()
+        }
+
+        let initialFrame = NSRect(x: -16000, y: -16000, width: width, height: 720)
+        let win = NSWindow(
+            contentRect: initialFrame,
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        win.isReleasedWhenClosed = false
+        // Non-zero tiny alpha keeps WebKit painting offscreen while remaining invisible off-screen.
+        win.alphaValue = 0.01
+        win.ignoresMouseEvents = true
+        win.hasShadow = false
+        win.collectionBehavior = [.transient, .ignoresCycle]
+
+        let ucc = WKUserContentController()
+        ucc.addUserScript(WKUserScript(source: snapshotRafShimJS, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+        let config = WKWebViewConfiguration()
+        config.userContentController = ucc
+        config.defaultWebpagePreferences.allowsContentJavaScript = true
+
+        let wv = WKWebView(frame: NSRect(x: 0, y: 0, width: width, height: 720), configuration: config)
+        wv.navigationDelegate = self
+        wv.wantsLayer = true
+        win.contentView = wv
+        win.orderBack(nil)
+
+        self.hostWindow = win
+        self.webView = wv
+
+        wv.load(URLRequest(url: server.entryURL))
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        server.stop()
+        fail("Navigation failed: \(error.localizedDescription)")
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        server.stop()
+        fail("Failed to load HTML: \(error.localizedDescription)")
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        // Wait 380ms so Canvas/rAF games, dynamic scripts, fonts, and images finish initial frames.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.38) { [weak self] in
+            self?.measureAndCapture()
+        }
+    }
+
+    private func measureAndCapture() {
+        guard !finished, let wv = webView else { return }
+        let measureJs = """
+        (function() {
+          var b = document.body, d = document.documentElement;
+          var bStyle = b ? getComputedStyle(b) : null;
+          var dStyle = d ? getComputedStyle(d) : null;
+          var bg = (bStyle && bStyle.backgroundColor) || "";
+          var bgImg = (bStyle && bStyle.backgroundImage) || "none";
+          var dbg = (dStyle && dStyle.backgroundColor) || "";
+          var dbgImg = (dStyle && dStyle.backgroundImage) || "none";
+          var bTransparent = (!bg || bg === "rgba(0, 0, 0, 0)" || bg === "transparent") && (!bgImg || bgImg === "none");
+          var dTransparent = (!dbg || dbg === "rgba(0, 0, 0, 0)" || dbg === "transparent") && (!dbgImg || dbgImg === "none");
+          if (bTransparent && dTransparent && d) {
+            d.style.backgroundColor = "#ffffff";
+          } else if (!bTransparent && dTransparent && d && bg && bg !== "rgba(0, 0, 0, 0)" && bg !== "transparent") {
+            d.style.backgroundColor = bg;
+          }
+          var vh = window.innerHeight || 720;
+          var bOff = b ? b.offsetHeight : 0;
+          var dOff = d ? d.offsetHeight : 0;
+          var bScroll = b ? b.scrollHeight : 0;
+          var dScroll = d ? d.scrollHeight : 0;
+          if (dScroll <= vh && bScroll <= vh && bOff > 0 && bOff < vh) {
+            var marginBottom = bStyle ? (parseFloat(bStyle.marginTop) || 0) + (parseFloat(bStyle.marginBottom) || 0) : 0;
+            var maxBottom = Math.ceil(b.getBoundingClientRect().bottom + window.scrollY + marginBottom);
+            return Math.max(bOff + Math.ceil(marginBottom), maxBottom);
+          }
+          return Math.max(bScroll, bOff, dScroll, dOff);
+        })()
+        """
+        wv.evaluateJavaScript(measureJs) { [weak self] result, _ in
+            guard let self = self, !self.finished else { return }
+            let rawHeight: CGFloat
+            if let num = result as? NSNumber {
+                rawHeight = CGFloat(truncating: num)
+            } else if let dbl = result as? Double {
+                rawHeight = CGFloat(dbl)
+            } else {
+                rawHeight = 720
+            }
+            let targetHeight = min(self.maxHeight, max(120, ceil(rawHeight)))
+            self.hostWindow?.setContentSize(NSSize(width: self.width, height: targetHeight))
+            wv.frame = NSRect(x: 0, y: 0, width: self.width, height: targetHeight)
+            wv.layoutSubtreeIfNeeded()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.10) { [weak self] in
+                self?.captureNow(height: targetHeight)
+            }
+        }
+    }
+
+    private func captureNow(height: CGFloat? = nil) {
+        guard !finished, let wv = webView else { return }
+        finished = true
+        let h = height ?? max(120, min(maxHeight, wv.bounds.height))
+        let snap = WKSnapshotConfiguration()
+        snap.rect = NSRect(x: 0, y: 0, width: width, height: h)
+        snap.snapshotWidth = NSNumber(value: Double(width))
+        wv.takeSnapshot(with: snap) { [weak self] image, error in
+            guard let self = self else { _exit(1) }
+            self.server.stop()
+            if let error = error {
+                fail("Snapshot failed: \(error.localizedDescription)")
+            }
+            guard let image = image,
+                  let tiff = image.tiffRepresentation,
+                  let rep = NSBitmapImageRep(data: tiff),
+                  let png = rep.representation(using: .png, properties: [:]) else {
+                fail("Failed to encode PNG snapshot")
+            }
+            do {
+                try FileManager.default.createDirectory(at: self.outUrl.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try png.write(to: self.outUrl, options: .atomic)
+                _exit(0)
+            } catch {
+                fail("Failed to write PNG: \(error.localizedDescription)")
+            }
+        }
+    }
+}
+
+// MARK: - Live Interactive WKWebView Window with Toolbar
+
+private final class InteractiveController: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate {
+    let server: LocalHTTPServer
+    var customTitle: String?
+    let readyFile: String?
+    let pidFile: String?
+    let controlFile: String?
+    var window: NSWindow?
+    var webView: WKWebView?
+    var titleLabel: NSTextField?
+    var zoomLabel: NSTextField?
+    var sourceBtn: NSButton?
+    var showingSource = false
+    var signaledReady = false
+    var isHiddenIdle = false
+    var idleTimer: DispatchWorkItem?
+    var activityToken: NSObjectProtocol?
+
+    init(common: CommonOpts, title: String?, readyFile: String?, pidFile: String?, controlFile: String?) {
+        self.server = LocalHTTPServer(common: common)
+        self.customTitle = title
+        self.readyFile = readyFile
+        self.pidFile = pidFile
+        self.controlFile = controlFile
+        super.init()
+    }
+
+    private func writeControlInfo() {
+        guard let cf = controlFile, !cf.isEmpty else { return }
+        let dir = URL(fileURLWithPath: cf).deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try? "\(server.port)\n\(getpid())\n".write(toFile: cf, atomically: true, encoding: .utf8)
+    }
+
+    private func removeControlInfo() {
+        if let cf = controlFile, !cf.isEmpty {
+            try? FileManager.default.removeItem(atPath: cf)
+        }
+    }
+
+    private func cancelIdleExit() {
+        idleTimer?.cancel()
+        idleTimer = nil
+    }
+
+    private func scheduleIdleExit() {
+        cancelIdleExit()
+        let work = DispatchWorkItem { [weak self] in
+            self?.removeControlInfo()
+            self?.server.stop()
+            NSApp.terminate(nil)
+        }
+        idleTimer = work
+        // Keep WKWebView warm for 10 minutes after closing so next HTML click opens in ~30ms!
+        DispatchQueue.main.asyncAfter(deadline: .now() + 600, execute: work)
+    }
+
+    private func replacePreviousWindowIfNeeded() {
+        guard let pf = pidFile, !pf.isEmpty else { return }
+        if let text = try? String(contentsOfFile: pf, encoding: .utf8),
+           let oldPid = Int32(text.trimmingCharacters(in: .whitespacesAndNewlines)),
+           oldPid > 1, oldPid != getpid() {
+            Darwin.kill(oldPid, SIGTERM)
+        }
+        let dir = URL(fileURLWithPath: pf).deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try? "\(getpid())\n".write(toFile: pf, atomically: true, encoding: .utf8)
+    }
+
+    private func signalReadyIfNeeded() {
+        guard !signaledReady else { return }
+        signaledReady = true
+        if let rf = readyFile, !rf.isEmpty {
+            try? "ready\n".write(toFile: rf, atomically: true, encoding: .utf8)
+        }
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        guard FileManager.default.isReadableFile(atPath: server.htmlUrl.path) else {
+            fail("HTML file is not readable: \(server.htmlUrl.path)")
+        }
+        guard server.start() else {
+            fail("Failed to start local HTTP server")
+        }
+        // Prevent macOS App Nap from throttling our localhost HTTP & warm WebView when hidden.
+        activityToken = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+            reason: "Serve herdr-preview local HTTP and warm WKWebView"
+        )
+        replacePreviousWindowIfNeeded()
+        writeControlInfo()
+        server.onOpenRequest = { [weak self] common, title in
+            DispatchQueue.main.async {
+                self?.openNewDocument(common: common, title: title)
+            }
+        }
+        setupMenu()
+
+        let winW: CGFloat = 1120
+        let winH: CGFloat = 760
+        let barH: CGFloat = 38
+        let win = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: winW, height: winH),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        let displayTitle = customTitle ?? server.htmlUrl.lastPathComponent
+        win.title = displayTitle
+        win.center()
+        win.delegate = self
+        win.isReleasedWhenClosed = false
+        win.minSize = NSSize(width: 480, height: 320)
+
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: winW, height: winH))
+        root.autoresizingMask = [.width, .height]
+
+        // Top toolbar
+        let toolbar = NSVisualEffectView(frame: NSRect(x: 0, y: winH - barH, width: winW, height: barH))
+        toolbar.material = .titlebar
+        toolbar.blendingMode = .withinWindow
+        toolbar.state = .active
+        toolbar.autoresizingMask = [.width, .minYMargin]
+
+        let sep = NSBox(frame: NSRect(x: 0, y: 0, width: winW, height: 1))
+        sep.boxType = .separator
+        sep.autoresizingMask = [.width]
+        toolbar.addSubview(sep)
+
+        let stack = NSStackView(frame: NSRect(x: 10, y: 4, width: winW - 20, height: barH - 8))
+        stack.orientation = .horizontal
+        stack.alignment = .centerY
+        stack.spacing = 6
+        stack.autoresizingMask = [.width]
+
+        let backBtn = makeButton("←", tip: "Back", action: #selector(goBack))
+        let fwdBtn = makeButton("→", tip: "Forward", action: #selector(goForward))
+        let reloadBtn = makeButton("↻", tip: "Reload (⌘R)", action: #selector(reloadPage))
+
+        let label = NSTextField(labelWithString: displayTitle)
+        label.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+        label.textColor = .secondaryLabelColor
+        label.lineBreakMode = .byTruncatingMiddle
+        label.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        self.titleLabel = label
+
+        let zoomOutBtn = makeButton("−", tip: "Zoom out (⌘-)", action: #selector(zoomOut))
+        let zoomText = NSTextField(labelWithString: "100%")
+        zoomText.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        zoomText.textColor = .secondaryLabelColor
+        zoomText.alignment = .center
+        self.zoomLabel = zoomText
+        let zoomInBtn = makeButton("+", tip: "Zoom in (⌘+)", action: #selector(zoomIn))
+
+        let srcBtn = makeButton("Source", tip: "Toggle HTML source view", action: #selector(toggleSource))
+        self.sourceBtn = srcBtn
+        let folderBtn = makeButton("Folder", tip: "Open containing folder in Finder (⇧⌘R)", action: #selector(revealInFolder))
+        let browserBtn = makeButton("Browser ↗", tip: "Open live page in system browser", action: #selector(openInBrowser))
+
+        for v in [backBtn, fwdBtn, reloadBtn, label, zoomOutBtn, zoomText, zoomInBtn, srcBtn, folderBtn, browserBtn] {
+            stack.addArrangedSubview(v)
+        }
+        toolbar.addSubview(stack)
+        root.addSubview(toolbar)
+
+        // WebView
+        let config = WKWebViewConfiguration()
+        config.defaultWebpagePreferences.allowsContentJavaScript = true
+        config.preferences.setValue(true, forKey: "developerExtrasEnabled")
+
+        let wv = WKWebView(frame: NSRect(x: 0, y: 0, width: winW, height: winH - barH), configuration: config)
+        wv.autoresizingMask = [.width, .height]
+        wv.allowsMagnification = true
+        wv.allowsBackForwardNavigationGestures = true
+        wv.navigationDelegate = self
+        wv.uiDelegate = self
+        root.addSubview(wv)
+
+        win.contentView = root
+        self.window = win
+        self.webView = wv
+
+        NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            if event.keyCode == 53 { // Escape
+                self?.closeOrHide()
+                return nil
+            }
+            if event.modifierFlags.contains(.command) {
+                switch (event.charactersIgnoringModifiers ?? "").lowercased() {
+                case "w":
+                    self?.closeOrHide()
+                    return nil
+                case "=", "+":
+                    self?.zoomIn()
+                    return nil
+                case "-":
+                    self?.zoomOut()
+                    return nil
+                case "0":
+                    self?.zoomReset()
+                    return nil
+                case "r":
+                    if event.modifierFlags.contains(.shift) {
+                        self?.revealInFolder()
+                    } else {
+                        self?.reloadPage()
+                    }
+                    return nil
+                default:
+                    break
+                }
+            }
+            return event
+        }
+
+        // Load before showing window (present quickly after commit or 0.9s cap so slow fonts never block).
+        wv.load(URLRequest(url: server.entryURL))
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) { [weak self] in
+            self?.presentWindow()
+        }
+    }
+
+    private func openNewDocument(common: CommonOpts, title: String?) {
+        cancelIdleExit()
+        isHiddenIdle = false
+        NSApp.setActivationPolicy(.regular)
+        server.reconfigure(common: common)
+        customTitle = title
+        showingSource = false
+        sourceBtn?.title = "Source"
+        let displayTitle = title ?? server.htmlUrl.lastPathComponent
+        window?.title = displayTitle
+        titleLabel?.stringValue = displayTitle
+        webView?.pageZoom = 1.0
+        zoomLabel?.stringValue = "100%"
+        webView?.load(URLRequest(url: server.entryURL))
+        presentWindow(forceFocus: true)
+    }
+
+    private func closeOrHide() {
+        if controlFile != nil {
+            hideForReuse()
+        } else {
+            window?.close()
+        }
+    }
+
+    private func hideForReuse() {
+        isHiddenIdle = true
+        window?.orderOut(nil)
+        webView?.stopLoading()
+        webView?.loadHTMLString("", baseURL: nil)
+        NSApp.setActivationPolicy(.accessory)
+        scheduleIdleExit()
+    }
+
+    private func makeButton(_ title: String, tip: String, action: Selector) -> NSButton {
+        let b = NSButton(title: title, target: self, action: action)
+        b.bezelStyle = .recessed
+        b.controlSize = .small
+        b.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+        b.toolTip = tip
+        b.isBordered = true
+        b.setContentHuggingPriority(.required, for: .horizontal)
+        return b
+    }
+
+    private func focusWebView() {
+        guard !isHiddenIdle, let win = window, let wv = webView else { return }
+        if !win.isKeyWindow {
+            win.makeKeyAndOrderFront(nil)
+        }
+        win.makeFirstResponder(wv)
+        wv.evaluateJavaScript("window.focus();", completionHandler: nil)
+    }
+
+    private func presentWindow(forceFocus: Bool = false) {
+        guard !isHiddenIdle, let win = window else { return }
+        let wasHidden = !win.isVisible
+        if wasHidden || forceFocus {
+            if NSApp.activationPolicy() != .regular {
+                NSApp.setActivationPolicy(.regular)
+            }
+            NSRunningApplication.current.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
+            NSApp.activate(ignoringOtherApps: true)
+            win.makeKeyAndOrderFront(nil)
+            focusWebView()
+            // Re-assert keyboard focus after macOS finishes transitioning activation policy.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self] in
+                guard let self = self, !self.isHiddenIdle else { return }
+                NSApp.activate(ignoringOtherApps: true)
+                self.focusWebView()
+            }
+        }
+        signalReadyIfNeeded()
+    }
+
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        guard !isHiddenIdle else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+            self?.presentWindow()
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard !isHiddenIdle else { return }
+        if !showingSource, let pageTitle = webView.title, !pageTitle.isEmpty {
+            let suffix = customTitle ?? server.htmlUrl.lastPathComponent
+            let full = pageTitle == suffix ? pageTitle : "\(pageTitle) — \(suffix)"
+            window?.title = full
+            titleLabel?.stringValue = full
+        }
+        presentWindow(forceFocus: true)
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        presentWindow()
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        presentWindow()
+    }
+
+    func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+        if let url = navigationAction.request.url {
+            if url.host == "127.0.0.1" && url.port == Int(server.port) {
+                webView.load(navigationAction.request)
+            } else {
+                NSWorkspace.shared.open(url)
+            }
+        }
+        return nil
+    }
+
+    @objc private func goBack() { webView?.goBack() }
+    @objc private func goForward() { webView?.goForward() }
+    @objc private func reloadPage() { webView?.reload() }
+
+    @objc private func zoomIn() {
+        guard let wv = webView else { return }
+        wv.pageZoom = min(4.0, wv.pageZoom + 0.15)
+        zoomLabel?.stringValue = "\(Int(round(wv.pageZoom * 100)))%"
+    }
+
+    @objc private func zoomOut() {
+        guard let wv = webView else { return }
+        wv.pageZoom = max(0.3, wv.pageZoom - 0.15)
+        zoomLabel?.stringValue = "\(Int(round(wv.pageZoom * 100)))%"
+    }
+
+    @objc private func zoomReset() {
+        guard let wv = webView else { return }
+        wv.pageZoom = 1.0
+        zoomLabel?.stringValue = "100%"
+    }
+
+    @objc private func toggleSource() {
+        guard let wv = webView else { return }
+        showingSource.toggle()
+        sourceBtn?.title = showingSource ? "Preview" : "Source"
+        if showingSource {
+            wv.load(URLRequest(url: URL(string: "http://127.0.0.1:\(server.port)/__herdr_source__")!))
+        } else {
+            wv.load(URLRequest(url: server.entryURL))
+        }
+    }
+
+    @objc private func revealInFolder() {
+        NSWorkspace.shared.activateFileViewerSelecting([server.htmlUrl])
+    }
+
+    @objc private func openInBrowser() {
+        NSWorkspace.shared.open(server.entryURL)
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        if !isHiddenIdle, let wv = webView, window?.firstResponder !== wv {
+            window?.makeFirstResponder(wv)
+        }
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        if controlFile != nil {
+            hideForReuse()
+            return false
+        }
+        return true
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        removeControlInfo()
+        server.stop()
+        NSApp.terminate(nil)
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        removeControlInfo()
+        server.stop()
+    }
+
+    private func setupMenu() {
+        let mainMenu = NSMenu()
+        let appItem = NSMenuItem()
+        mainMenu.addItem(appItem)
+        let appMenu = NSMenu()
+        appMenu.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        appMenu.addItem(NSMenuItem.separator())
+        appMenu.addItem(withTitle: "Quit Preview", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appItem.submenu = appMenu
+
+        let editItem = NSMenuItem()
+        mainMenu.addItem(editItem)
+        let editMenu = NSMenu(title: "Edit")
+        editMenu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        editMenu.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+        editMenu.addItem(NSMenuItem.separator())
+        editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editItem.submenu = editMenu
+
+        NSApp.mainMenu = mainMenu
+    }
+}
+
+private let mode = parseArgs()
+private let app = NSApplication.shared
+private var activeDelegate: NSApplicationDelegate?
+switch mode {
+case let .snapshot(common, outPng, width, maxHeight):
+    app.setActivationPolicy(.prohibited)
+    let delegate = SnapshotController(common: common, outPng: outPng, width: width, maxHeight: maxHeight)
+    activeDelegate = delegate
+    app.delegate = delegate
+    app.run()
+case let .window(common, title, readyFile, pidFile, controlFile):
+    app.setActivationPolicy(.regular)
+    let delegate = InteractiveController(common: common, title: title, readyFile: readyFile, pidFile: pidFile, controlFile: controlFile)
+    activeDelegate = delegate
+    app.delegate = delegate
+    app.run()
+}

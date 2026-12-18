@@ -1,0 +1,42 @@
+{
+  "place": "none",
+  "title": "Herdr Preview",
+  "overlay": {
+    "kind": "dialog",
+    "width": 280,
+    "height": 410
+  },
+  "link_handlers": [
+    {
+      "kind": "file",
+      "pattern": "."
+    },
+    {
+      "kind": "url",
+      "pattern": "(?i)^https?://.*(localhost|127\\.0\\.0\\.1|::1|%3A%3A1)|^(file|sandbox):"
+    }
+  ],
+  "palette": [
+    {
+      "title": "Forwarded ports",
+      "group": "Herdr Preview",
+      "command": "mod.open",
+      "args": {
+        "name": "herdr-preview"
+      },
+      "words": "ssh tunnel localhost forward remote-open"
+    },
+    {
+      "title": "Files & images in this terminal",
+      "group": "Herdr Preview",
+      "command": "herdr-preview.gallery",
+      "words": "gallery pictures screenshots markdown html files images preview"
+    },
+    {
+      "title": "Codex links in this terminal",
+      "group": "Herdr Preview",
+      "command": "herdr-preview.codex",
+      "words": "codex links artifacts files downloads preview"
+    }
+  ]
+}

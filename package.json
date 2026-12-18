@@ -1,0 +1,25 @@
+{
+  "name": "herdr-preview",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Unified local & remote file and web preview mod for Herdr: zero-latency loading pill, SHA-256 caching, Markdown with inline images, live macOS WebKit HTML preview, Files sidebar, gallery, and SSH port forwarding.",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/CodeEagle/herdr-preview.git"
+  },
+  "scripts": {
+    "test": "node --test mods/herdr-preview/tests/*.test.mjs",
+    "check": "herdr-app check mods/herdr-preview"
+  },
+  "keywords": [
+    "herdr",
+    "herdr-mod",
+    "herdr-plugin",
+    "herdr-app",
+    "markdown-preview",
+    "html-preview",
+    "remote-open",
+    "file-jump"
+  ]
+}
