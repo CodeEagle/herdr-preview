@@ -15,6 +15,7 @@ import {
   readTextFile,
   layout,
   spaces,
+  focused,
   run,
   shared,
   setShared,
@@ -429,6 +430,23 @@ export async function stopForward(r) {
   await saveForwards();
 }
 
+export async function stopForwardByPort(port) {
+  if (!Number.isInteger(port)) return false;
+  const rec = fw.list.find((r) => r.port === port);
+  if (!rec) return false;
+  await stopForward(rec);
+  return true;
+}
+
+export async function detachForwardForBrowser(port) {
+  if (!Number.isInteger(port)) return;
+  const rec = fw.list.find((r) => r.port === port);
+  if (!rec || !rec.managedByWebView) return;
+  rec.managedByWebView = false;
+  used(rec, false);
+  await saveForwards();
+}
+
 export async function stopAll() {
   for (const r of [...fw.list]) await stopForward(r);
 }
@@ -461,7 +479,7 @@ async function pickFreeLocalPort(preferred) {
   return null;
 }
 
-async function forward({ machine, target, port: remotePort, host, auth, allowRemap = false }, sleep) {
+async function forward({ machine, target, port: remotePort, host, auth, allowRemap = false, managedByWebView = false, tab = null }, sleep) {
   // Reuse an existing live forward to the exact same (machine, remotePort)
   let cur = fw.list.find((r) => r.machine === machine && (r.remotePort ?? r.port) === remotePort);
   if (cur && !(await alive(cur))) {
@@ -472,6 +490,10 @@ async function forward({ machine, target, port: remotePort, host, auth, allowRem
   if (cur) {
     if (!cur.until) {
       used(cur, auth);
+      if (!managedByWebView && cur.managedByWebView) {
+        cur.managedByWebView = false;
+        await saveForwards();
+      }
       return { record: cur, reused: true };
     }
     await stopForward(cur);
@@ -534,6 +556,8 @@ async function forward({ machine, target, port: remotePort, host, auth, allowRem
     started: now,
     until: auth ? now + m.AUTH_SECONDS * 1000 : null,
     pending: true,
+    managedByWebView: Boolean(managedByWebView),
+    ...(tab ? { tab } : {}),
   };
   fw.list = [...fw.list.filter((x) => x.port !== localPort), record];
   await saveForwards();
@@ -1911,17 +1935,22 @@ export async function openFile(machine, path, extra = {}, current = () => true, 
       const label = machine ? `${m.baseName(path)} · ${machine}` : m.baseName(path);
       const liveTitle = files.title && files.title !== m.baseName(path) ? `${files.title} — ${label}` : label;
       const here = shared("layout");
-      const activeSpace = spaces().find((s) => s.active)?.id ?? extra.space ?? null;
+      const activeSpaceObj = spaces().find((s) => s.active) ?? null;
+      const activeSpace = activeSpaceObj?.id ?? extra.space ?? null;
+      const activeTab = extra.tab ?? focused()?.tab ?? activeSpaceObj?.tabs?.find((t) => t.active)?.id ?? activeSpace;
       if (!extra.forceWindow && here && hasFilesPanelInLayout()) {
         const reqId = makeJobId();
         const root = layout();
         const panelNode = findNode(root, "panel");
         const curPx = Number(panelNode?.size?.px) || 0;
+        const wasHidden = Boolean(panelNode?.hidden);
         setShared(m.OPEN_WEB_KEY, {
           id: reqId,
           time: Date.now(),
           layout: here,
           space: activeSpace,
+          tab: activeTab,
+          autoOpenedPanel: wasHidden,
           name: m.baseName(path),
           title: liveTitle,
           path,
@@ -2069,7 +2098,7 @@ export async function openRemoteRequestFile(machine, path, extra = {}) {
   }
 }
 
-export async function openWeb(machine, url, cx, loadId = null) {
+export async function openWeb(machine, url, cx, loadId = null, extra = {}) {
   try {
     const lb = m.loopbackTarget(url);
     if (!lb) {
@@ -2098,7 +2127,7 @@ export async function openWeb(machine, url, cx, loadId = null) {
         await cx.open_url(url);
         return;
       }
-      const r = await ensureForward({ machine, target, port: lb.port, host: lb.host, auth: true, allowRemap: false }, (ms) => cx.sleep(ms));
+      const r = await ensureForward({ machine, target, port: lb.port, host: lb.host, auth: true, allowRemap: false, managedByWebView: false }, (ms) => cx.sleep(ms));
       throwIfCancelled(loadId);
       finishLoad(loadId);
       if (r.error) {
@@ -2115,7 +2144,13 @@ export async function openWeb(machine, url, cx, loadId = null) {
       return;
     }
 
-    // Direct localhost web app (BOTH local and remote): open in right-sidebar docked WebView!
+    // Direct localhost web app (BOTH local and remote): open in right-sidebar docked WebView scoped to this tab!
+    const here = shared("layout");
+    const canDock = Boolean(here && hasFilesPanelInLayout());
+    const activeSpaceObj = spaces().find((s) => s.active) ?? null;
+    const activeSpace = activeSpaceObj?.id ?? extra.space ?? null;
+    const activeTab = extra.tab ?? focused()?.tab ?? activeSpaceObj?.tabs?.find((t) => t.active)?.id ?? activeSpace;
+
     let effectiveUrl = url;
     let localPort = lb.port;
     const remotePort = lb.port;
@@ -2136,7 +2171,7 @@ export async function openWeb(machine, url, cx, loadId = null) {
         return;
       }
       const r = await ensureForward(
-        { machine, target, port: lb.port, host: lb.host, auth: false, allowRemap: true },
+        { machine, target, port: lb.port, host: lb.host, auth: false, allowRemap: true, managedByWebView: canDock, tab: activeTab },
         (ms) => cx.sleep(ms),
       );
       throwIfCancelled(loadId);
@@ -2162,18 +2197,19 @@ export async function openWeb(machine, url, cx, loadId = null) {
       ? `${displayHost} (→ :${localPort}) · ${originBadge}`
       : `${displayHost} · ${originBadge}`;
 
-    const here = shared("layout");
-    const activeSpace = spaces().find((s) => s.active)?.id ?? null;
-    if (here && hasFilesPanelInLayout()) {
+    if (canDock) {
       const reqId = makeJobId();
       const root = layout();
       const panelNode = findNode(root, "panel");
       const curPx = Number(panelNode?.size?.px) || 0;
+      const wasHidden = Boolean(panelNode?.hidden);
       setShared(m.OPEN_WEB_KEY, {
         id: reqId,
         time: Date.now(),
         layout: here,
         space: activeSpace,
+        tab: activeTab,
+        autoOpenedPanel: wasHidden,
         isLiveUrl: true,
         url: effectiveUrl,
         originalUrl: url,
@@ -2225,11 +2261,12 @@ export async function openTarget(t, cx) {
 
   try {
     throwIfCancelled(loadId);
-    if (t.kind === "web") return await openWeb(t.machine, t.url, cx, loadId);
+    if (t.kind === "web") return await openWeb(t.machine, t.url, cx, loadId, { tab: t.tab ?? null, space: t.space ?? null });
 
     const extra = {
       ...(t.terminal ? { terminal: t.terminal, cwd: t.cwd ?? null } : {}),
       ...(t.space ? { space: t.space } : {}),
+      ...(t.tab ? { tab: t.tab } : {}),
       ...(t.line ? { line: t.line } : {}),
       ...(t.column ? { column: t.column } : {}),
       ...(t.repairTerminal ? { repairTerminal: t.repairTerminal } : {}),

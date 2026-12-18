@@ -118,9 +118,9 @@ test("URL routing intercepts both remote & local localhost URLs, remote OAuth ca
 
   const localLoop = m.linkClick({
     link: { kind: "url", raw: loop5173, url: loop5173 },
-    source: { terminal: "t1", machine: null, cwd: "/Users/lincoln" },
+    source: { terminal: "t1", machine: null, cwd: "/Users/lincoln", tab: "tb-1", space: "sp-1" },
   });
-  assert.deepEqual(localLoop, { kind: "web", machine: null, url: loop5173 });
+  assert.deepEqual(localLoop, { kind: "web", machine: null, url: loop5173, tab: "tb-1", space: "sp-1" });
 
   const localOauth = m.linkClick({
     link: { kind: "url", raw: oauthUrl, url: oauthUrl },

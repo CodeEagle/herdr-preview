@@ -205,7 +205,39 @@ function panelDockMetrics() {
   return { visible, rightInset, bottomInset, cornerRadius: cornerRadius * zoom };
 }
 
+function activeTabId() {
+  const f = focused();
+  if (f?.tab) return f.tab;
+  const space = spaces().find((s) => s.active);
+  return space?.tabs?.find((t) => t.active)?.id ?? space?.id ?? null;
+}
+
+function allLiveTabIds() {
+  const set = new Set();
+  for (const s of spaces()) {
+    if (s.id) set.add(s.id);
+    for (const t of s.tabs ?? []) {
+      if (t.id) set.add(t.id);
+    }
+  }
+  const f = focused();
+  if (f?.tab) set.add(f.tab);
+  return set;
+}
+
 export class FilesController {
+  get web() {
+    const tab = activeTabId();
+    return tab ? (this.websByTab?.get(tab) ?? null) : null;
+  }
+
+  set web(value) {
+    const tab = value?.tab || activeTabId();
+    if (!tab || !this.websByTab) return;
+    if (value) this.websByTab.set(tab, { ...value, tab });
+    else this.websByTab.delete(tab);
+  }
+
   init(cx) {
     this.saved = new Map();
     this.entries = new Map();
@@ -219,7 +251,9 @@ export class FilesController {
     this.fileTarget = null;
     this.lastRequest = null;
     this.pendingReqTask = null;
-    this.web = null;
+    this.websByTab = new Map();
+    this.autoOpenedTabs = new Set();
+    this.lastActiveTab = activeTabId();
     this.webSlot = null;
     this.webLaunchedId = null;
     this.webLaunching = false;
@@ -234,6 +268,7 @@ export class FilesController {
     this.consumeRequestedWeb(cx);
     cx.timer.every(500, (cx) => this.refreshIfDue(cx));
     cx.timer.every(120, (cx) => {
+      this.handleTabSwitch(cx);
       if (this.web) this.syncDockedWeb(cx);
     });
     cx.spawn(async (cx) => {
@@ -250,24 +285,105 @@ export class FilesController {
     this.context?.watch?.pending?.cancel();
     this.code?.release();
     this.code = null;
-    if (this.web) {
-      this.web = null;
+    if (this.websByTab?.size) {
+      for (const w of this.websByTab.values()) {
+        this.releaseForwardIfUnused(w, null);
+      }
+      this.websByTab.clear();
+      this.autoOpenedTabs.clear();
       host.sendHtmlDock({ action: "hide" }).catch(() => {});
     }
   }
 
+  releaseForwardIfUnused(closedWeb, excludeTab = null) {
+    if (!closedWeb?.isLiveUrl || !closedWeb.remoteMachine || !closedWeb.localPort || closedWeb.browserDetached) return;
+    for (const [tabId, other] of this.websByTab.entries()) {
+      if (tabId === excludeTab || other === closedWeb) continue;
+      if (other?.isLiveUrl && other.localPort === closedWeb.localPort && other.remoteMachine === closedWeb.remoteMachine) {
+        return; // another tab still uses this tunnel
+      }
+    }
+    host.stopForwardByPort(closedWeb.localPort).catch(() => {});
+  }
+
+  pruneClosedTabs() {
+    if (!this.websByTab?.size) return;
+    const live = allLiveTabIds();
+    if (!live.size) return;
+    for (const [tabId, w] of [...this.websByTab.entries()]) {
+      if (!live.has(tabId)) {
+        this.websByTab.delete(tabId);
+        this.autoOpenedTabs.delete(tabId);
+        this.releaseForwardIfUnused(w, tabId);
+        if (this.webLaunchedId === w.id) {
+          this.webLaunchedId = null;
+          this.lastDockPayloadKey = null;
+          host.sendHtmlDock({ action: "hide" }).catch(() => {});
+        }
+      }
+    }
+  }
+
+  handleTabSwitch(cx = null, { inRender = false } = {}) {
+    const curTab = activeTabId();
+    if (!curTab || curTab === this.lastActiveTab) return false;
+    const prevTab = this.lastActiveTab;
+    this.lastActiveTab = curTab;
+
+    const nextWeb = this.websByTab.get(curTab) ?? null;
+    const applyLayout = (taskCx) => {
+      if (nextWeb) {
+        this.lastDockPayloadKey = null;
+        run("layout.select", { stack: "panel-body", child: "files" });
+        run("layout.show", { id: "panel" });
+        if (taskCx && this.webSlot) this.syncDockedWeb(taskCx, { open: this.webLaunchedId !== nextWeb.id });
+      } else {
+        if (this.lastDockPayloadKey !== "hidden") {
+          this.lastDockPayloadKey = "hidden";
+          host.sendHtmlDock({ visible: false }).catch(() => {});
+        }
+        if (prevTab && this.autoOpenedTabs.has(prevTab)) {
+          run("layout.hide", { id: "panel" });
+        }
+      }
+    };
+
+    if (inRender && cx) {
+      cx.spawn((taskCx) => {
+        applyLayout(taskCx);
+        taskCx.notify();
+      });
+    } else {
+      applyLayout(cx);
+      cx?.notify();
+    }
+    return true;
+  }
+
   refreshIfDue(cx) {
-    if (this.web) {
+    this.pruneClosedTabs();
+    this.handleTabSwitch(cx);
+    const curWeb = this.web;
+    if (curWeb) {
       this.syncDockedWeb(cx);
-      if (this.webLaunchedId === this.web.id) {
-        const expectedId = this.web.id;
+      if (this.webLaunchedId === curWeb.id) {
+        const expectedId = curWeb.id;
+        const expectedTab = curWeb.tab;
         cx.spawn(async (cx) => {
           const st = await host.readHtmlDockState();
-          if (this.web?.id === expectedId && (st === "closed" || st === "floating")) {
-            if (st === "floating") this.lastFloatedWeb = this.web;
-            this.web = null;
+          const still = expectedTab ? this.websByTab.get(expectedTab) : null;
+          if (still?.id === expectedId && (st === "closed" || st === "floating")) {
+            if (st === "floating") {
+              this.lastFloatedWeb = still;
+            } else {
+              this.releaseForwardIfUnused(still, expectedTab);
+            }
+            const shouldHidePanel = st === "closed" && this.autoOpenedTabs.has(expectedTab);
+            this.websByTab.delete(expectedTab);
+            this.autoOpenedTabs.delete(expectedTab);
             this.webLaunchedId = null;
             this.lastDockPayloadKey = null;
+            if (shouldHidePanel && activeTabId() === expectedTab) run("layout.hide", { id: "panel" });
             cx.notify();
           }
         });
@@ -277,9 +393,10 @@ export class FilesController {
       cx.spawn(async (cx) => {
         const st = await host.readHtmlDockState();
         if (!this.web && this.lastFloatedWeb === candidate && st === "docked") {
+          const targetTab = activeTabId() || candidate.tab;
           this.lastFloatedWeb = null;
           this.clearFile();
-          this.web = candidate;
+          this.websByTab.set(targetTab, { ...candidate, tab: targetTab });
           this.webLaunchedId = candidate.id;
           this.lastDockPayloadKey = null;
           run("layout.select", { stack: "panel-body", child: "files" });
@@ -490,9 +607,13 @@ export class FilesController {
   }
 
   closeWeb(cx = null, { hidePanel = false } = {}) {
-    if (!this.web) return;
-    this.web = null;
-    this.webLaunchedId = null;
+    const tab = activeTabId();
+    const cur = tab ? this.websByTab.get(tab) : null;
+    if (!cur) return;
+    this.websByTab.delete(tab);
+    this.autoOpenedTabs.delete(tab);
+    this.releaseForwardIfUnused(cur, tab);
+    if (this.webLaunchedId === cur.id) this.webLaunchedId = null;
     this.lastDockPayloadKey = null;
     host.sendHtmlDock({ action: "hide" }).catch(() => {});
     if (hidePanel) run("layout.hide", { id: "panel" });
@@ -500,10 +621,12 @@ export class FilesController {
   }
 
   floatWeb(cx) {
-    const w = this.web;
+    const tab = activeTabId();
+    const w = tab ? this.websByTab.get(tab) : null;
     if (!w) return;
     this.lastFloatedWeb = w;
-    this.web = null;
+    this.websByTab.delete(tab);
+    this.autoOpenedTabs.delete(tab);
     this.webLaunchedId = null;
     this.lastDockPayloadKey = null;
     cx?.notify();
@@ -520,13 +643,18 @@ export class FilesController {
   }
 
   webAction(action, cx) {
-    if (!this.web) return;
+    const tab = activeTabId();
+    const w = tab ? this.websByTab.get(tab) : null;
+    if (!w) return;
     if (action === "toggleSource") {
-      this.web = { ...this.web, source: !this.web.source };
+      this.websByTab.set(tab, { ...w, source: !w.source });
       cx?.notify();
     } else if (action === "toggleFit") {
-      this.web = { ...this.web, fit: this.web.fit === false };
+      this.websByTab.set(tab, { ...w, fit: w.fit === false });
       cx?.notify();
+    } else if (action === "browser" && w.isLiveUrl && w.remoteMachine && w.localPort) {
+      this.websByTab.set(tab, { ...w, browserDetached: true });
+      host.detachForwardForBrowser(w.localPort).catch(() => {});
     }
     host.sendHtmlDock({ action }).catch(() => {});
   }
@@ -594,8 +722,17 @@ export class FilesController {
     setShared(m.OPEN_WEB_KEY, null);
     if (Date.now() - (request.time ?? 0) > m.REQUEST_TTL) return false;
 
+    const targetTab = request.tab || activeTabId();
+    const prev = targetTab ? this.websByTab.get(targetTab) : null;
+    if (prev && prev.localPort !== request.localPort) {
+      this.releaseForwardIfUnused(prev, targetTab);
+    }
     this.clearFile();
-    this.web = { ...request, source: false, fit: true };
+    if (targetTab) {
+      this.websByTab.set(targetTab, { ...request, tab: targetTab, source: false, fit: true });
+      if (request.autoOpenedPanel) this.autoOpenedTabs.add(targetTab);
+      this.lastActiveTab = targetTab;
+    }
     this.webLaunchedId = null;
     this.lastDockPayloadKey = null;
     if (cx && this.webSlot) this.syncDockedWeb(cx, { open: true });
@@ -825,6 +962,7 @@ export class FilesController {
 
   render(cx) {
     if (!checking()) {
+      this.handleTabSwitch(cx, { inRender: true });
       if (locKey() !== this.context?.key) this.refresh(cx);
       else this.refreshIfDue(cx);
       const pendingReq = shared(m.OPEN_CODE_KEY);

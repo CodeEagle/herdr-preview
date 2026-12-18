@@ -1182,9 +1182,10 @@ export default class HerdrPreview extends View {
           this.drainClicks(cx);
         });
       }
+      const visibleForwards = host.forwards().filter((r) => !r.managedByWebView);
       return views.floatingBar({
         loads,
-        forwards: host.forwards(),
+        forwards: visibleForwards,
         vertical: Boolean(placement()?.vertical),
         act: {
           cancelLoad: (id) => host.cancelLoad(id),

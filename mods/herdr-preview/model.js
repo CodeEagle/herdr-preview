@@ -423,6 +423,7 @@ export function linkClick(click) {
 
   const cwd = typeof src.cwd === "string" && src.cwd.startsWith("/") && !hasControl(src.cwd) ? src.cwd : null;
   const space = typeof src.space === "string" && src.space && !hasControl(src.space) ? src.space : null;
+  const tab = typeof src.tab === "string" && src.tab && !hasControl(src.tab) ? src.tab : null;
 
   // 1. HTTP(S) links:
   //    - Remote terminals: intercept localhost URLs AND OAuth loopback redirects (SSH port forwarding + sidebar WebView).
@@ -435,7 +436,13 @@ export function linkClick(click) {
     const lb = loopbackTarget(page.url);
     if (!lb) return null;
     if (!machine && lb.auth) return null;
-    return { kind: "web", machine, url: page.url };
+    return {
+      kind: "web",
+      machine,
+      url: page.url,
+      ...(tab ? { tab } : {}),
+      ...(space ? { space } : {}),
+    };
   }
 
   // 2. File links (`file` kind, `file://`, `sandbox:/`): handled uniformly for local & remote!
@@ -474,6 +481,7 @@ export function linkClick(click) {
     ...(terminal ? { terminal } : {}),
     ...(cwd ? { cwd } : {}),
     ...(space ? { space } : {}),
+    ...(tab ? { tab } : {}),
     ...(parsed.line ? { line: parsed.line } : {}),
     ...(parsed.column ? { column: parsed.column } : {}),
     ...(repairTerminal ? { repairTerminal } : {}),
