@@ -969,6 +969,14 @@ private final class InteractiveController: NSObject, NSApplicationDelegate, NSWi
         return NSRect(x: cgX, y: primaryH - cgY - spec.height, width: spec.width, height: spec.height)
     }
 
+    private func isHerdrOrSelfFrontmost(herdrPid: pid_t) -> Bool {
+        guard let front = NSWorkspace.shared.frontmostApplication else { return false }
+        let pid = front.processIdentifier
+        if pid == herdrPid || pid == getpid() { return true }
+        let name = (front.localizedName ?? "").lowercased()
+        return name == "herdr" || name == "herdr-app" || name == "herdr preview"
+    }
+
     private func syncDockPosition(reorder: Bool) {
         guard isDocked, !isHiddenIdle, let dw = dockWindow, let spec = dockSpec else { return }
         if !spec.visible {
@@ -998,15 +1006,22 @@ private final class InteractiveController: NSObject, NSApplicationDelegate, NSWi
             layer.maskedCorners = [.layerMaxXMinYCorner]
             layer.masksToBounds = true
         }
-        let needsOrder = reorder || !dw.isVisible || herdr.number != lastHerdrWinNum
-        if needsOrder {
-            lastHerdrWinNum = herdr.number
-            dw.level = .normal
-            if herdr.number > 0 {
-                dw.order(.above, relativeTo: herdr.number)
-            } else {
-                dw.orderFront(nil)
+        // macOS WindowServer ignores cross-process `order(.above, relativeTo:)`.
+        // Float above Herdr while Herdr (or Herdr Preview) is frontmost, and drop to `.normal`
+        // when another app takes focus so we never cover Chrome/Slack/Finder.
+        let frontHerdr = isHerdrOrSelfFrontmost(herdrPid: herdr.pid)
+        let wantLevel: NSWindow.Level = frontHerdr ? .floating : .normal
+        if dw.level != wantLevel {
+            dw.level = wantLevel
+        }
+        if frontHerdr {
+            if reorder || !dw.isVisible || herdr.number != lastHerdrWinNum {
+                lastHerdrWinNum = herdr.number
+                dw.orderFrontRegardless()
             }
+        } else if !dw.isVisible {
+            lastHerdrWinNum = herdr.number
+            dw.orderFront(nil)
         }
     }
 
@@ -1160,14 +1175,9 @@ private final class InteractiveController: NSObject, NSApplicationDelegate, NSWi
             forName: NSWorkspace.didActivateApplicationNotification,
             object: nil,
             queue: .main
-        ) { [weak self] note in
+        ) { [weak self] _ in
             guard let self = self, self.isDocked, !self.isHiddenIdle else { return }
-            if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication {
-                let name = (app.localizedName ?? "").lowercased()
-                if name.contains("herdr") {
-                    self.syncDockPosition(reorder: true)
-                }
-            }
+            self.syncDockPosition(reorder: true)
         }
         setupMenu()
 
