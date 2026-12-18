@@ -53,6 +53,51 @@ export const _state = S;
 
 const WATCH_MS = 120;
 const OWNER_MS = 2000;
+const OVERLAY_CONTEXT = "HerdrPreviewOverlay";
+const CLOSE_ACTION = "herdr_preview::close";
+let overlayKeysBound = false;
+
+function isMacPlatform() {
+  const plat = appWindow()?.platform;
+  return plat !== "linux" && plat !== "windows";
+}
+
+function closeShortcutHint() {
+  return isMacPlatform() ? "Esc / ⌘W" : "Esc / Ctrl+W";
+}
+
+function isCloseKeyEvent(e) {
+  if (!e) return false;
+  if (e.key === "escape" || e.keystroke === "escape") return true;
+  if (isMacPlatform()) {
+    return e.keystroke === "cmd-w" || (Boolean(e.modifiers?.platform) && String(e.key ?? "").toLowerCase() === "w");
+  }
+  return (
+    e.keystroke === "ctrl-w" ||
+    e.keystroke === "cmd-w" ||
+    ((Boolean(e.modifiers?.control) || Boolean(e.modifiers?.platform)) && String(e.key ?? "").toLowerCase() === "w")
+  );
+}
+
+function ensureOverlayKeyBindings(cx) {
+  if (overlayKeysBound || checking() || typeof cx?.bind_keys !== "function") return;
+  overlayKeysBound = true;
+  const bindings = isMacPlatform()
+    ? [
+        { keystroke: "escape", action: CLOSE_ACTION, context: OVERLAY_CONTEXT },
+        { keystroke: "cmd-w", action: CLOSE_ACTION, context: OVERLAY_CONTEXT },
+      ]
+    : [
+        { keystroke: "escape", action: CLOSE_ACTION, context: OVERLAY_CONTEXT },
+        { keystroke: "ctrl-w", action: CLOSE_ACTION, context: OVERLAY_CONTEXT },
+        { keystroke: "cmd-w", action: CLOSE_ACTION, context: OVERLAY_CONTEXT },
+      ];
+  try {
+    cx.bind_keys(bindings);
+  } catch {
+    overlayKeysBound = false;
+  }
+}
 
 class TransferTimeout extends Error {}
 async function withDeadline(cx, ms, work) {
@@ -119,6 +164,14 @@ export default class HerdrPreview extends View {
 
     this.handle = cx.focus_handle();
     this.handle.focus();
+    ensureOverlayKeyBindings(cx);
+    if (!checking()) {
+      // Re-assert keyboard focus after mount so popped-up overlays immediately accept Esc and Cmd+W / Ctrl+W.
+      cx.spawn(async (cx) => {
+        await cx.sleep(16);
+        this.handle?.focus();
+      });
+    }
 
     if (this.role === "viewer" || this.role === "markdown" || this.role === "html" || this.role === "code") {
       const p = props() ?? {};
@@ -616,11 +669,14 @@ export default class HerdrPreview extends View {
   }
 
   menuKey(e, cx) {
+    if (isCloseKeyEvent(e)) {
+      cx.stop_propagation();
+      return this.dismissOverlay();
+    }
     const n = this.items().length || 1;
     if (e.key === "down") this.at = (this.at + 1) % n;
     else if (e.key === "up") this.at = (this.at + n - 1) % n;
     else if (e.key === "enter") return this.choose(this.at, cx);
-    else if (e.key === "escape") return this.dismissOverlay();
     else return;
     cx.notify();
   }
@@ -837,14 +893,17 @@ export default class HerdrPreview extends View {
               : "This terminal hasn't printed the path of an image, Markdown or HTML file that's still there.",
       handle: this.handle,
       barHeight: host.BAR,
+      closeHint: closeShortcutHint(),
       act: {
         open: (path, cx) => this.openTile(this.tiles.findIndex((t) => t.path === path), cx),
         step: (d, cx) => this.stepTile(d, cx),
         reload: (cx) => this.loadGallery(cx),
         close: () => this.dismissOverlay(),
         key: (e, cx) => {
-          if (e.key === "escape") this.dismissOverlay();
-          else if (e.key === "r") this.loadGallery(cx);
+          if (isCloseKeyEvent(e)) {
+            cx.stop_propagation();
+            this.dismissOverlay();
+          } else if (e.key === "r") this.loadGallery(cx);
           else if (e.key === "left" || e.key === "right") this.stepTile(e.key === "left" ? -1 : 1, cx);
         },
       },
@@ -1092,8 +1151,10 @@ export default class HerdrPreview extends View {
       link: (url, cx) => this.openRelativeOrWebLink(url, cx),
       close: () => this.dismissOverlay(),
       key: (e, cx) => {
-        if (e.key === "escape") this.dismissOverlay();
-        else if (this.role === "viewer" && (e.key === "left" || e.key === "right")) {
+        if (isCloseKeyEvent(e)) {
+          cx.stop_propagation();
+          this.dismissOverlay();
+        } else if (this.role === "viewer" && (e.key === "left" || e.key === "right")) {
           this.viewerActs().step(e.key === "left" ? -1 : 1, cx);
         } else if ((this.role === "viewer" || (this.role === "html" && this.mode === "preview")) && (e.key === "space" || e.key === "f")) {
           this.fit = !this.fit;
@@ -1135,6 +1196,8 @@ export default class HerdrPreview extends View {
     const fontFamily = st.font_family;
     const fontSize = st.font_size;
 
+    const closeHint = closeShortcutHint();
+
     if (this.role === "viewer") {
       return views.viewer({
         props: props() ?? {},
@@ -1143,6 +1206,7 @@ export default class HerdrPreview extends View {
         note: this.note,
         handle: this.handle,
         barHeight: host.BAR,
+        closeHint,
         act: this.viewerActs(),
       });
     }
@@ -1158,6 +1222,7 @@ export default class HerdrPreview extends View {
         note: this.note,
         handle: this.handle,
         barHeight: host.BAR,
+        closeHint,
         act: this.viewerActs(),
       });
     }
@@ -1174,6 +1239,7 @@ export default class HerdrPreview extends View {
         note: this.note,
         handle: this.handle,
         barHeight: host.BAR,
+        closeHint,
         act: this.viewerActs(),
       });
     }
@@ -1188,6 +1254,7 @@ export default class HerdrPreview extends View {
         note: this.note,
         handle: this.handle,
         barHeight: host.BAR,
+        closeHint,
         act: this.viewerActs(),
       });
     }
@@ -1203,6 +1270,7 @@ export default class HerdrPreview extends View {
         handle: this.handle,
         act: {
           choose: (i, cx) => this.choose(i, cx),
+          close: () => this.dismissOverlay(),
           key: (e, cx) => this.menuKey(e, cx),
         },
       });
@@ -1235,7 +1303,13 @@ export default class HerdrPreview extends View {
             this.dismissOverlay();
             this.command("codex");
           },
-          key: (e) => e.key === "escape" && this.dismissOverlay(),
+          close: () => this.dismissOverlay(),
+          key: (e, cx) => {
+            if (isCloseKeyEvent(e)) {
+              cx.stop_propagation();
+              this.dismissOverlay();
+            }
+          },
         },
       });
     }

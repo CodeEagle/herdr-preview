@@ -690,6 +690,8 @@ private final class InteractiveController: NSObject, NSApplicationDelegate, NSWi
     var titleLabel: NSTextField?
     var zoomLabel: NSTextField?
     var sourceBtn: NSButton?
+    var pinBtn: NSButton?
+    var alwaysOnTop = true
     var showingSource = false
     var signaledReady = false
     var isHiddenIdle = false
@@ -791,6 +793,8 @@ private final class InteractiveController: NSObject, NSApplicationDelegate, NSWi
         win.delegate = self
         win.isReleasedWhenClosed = false
         win.minSize = NSSize(width: 480, height: 320)
+        win.level = alwaysOnTop ? .floating : .normal
+        win.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
 
         let root = NSView(frame: NSRect(x: 0, y: 0, width: winW, height: winH))
         root.autoresizingMask = [.width, .height]
@@ -833,12 +837,16 @@ private final class InteractiveController: NSObject, NSApplicationDelegate, NSWi
         self.zoomLabel = zoomText
         let zoomInBtn = makeButton("+", tip: "Zoom in (⌘+)", action: #selector(zoomIn))
 
+        let pinBtn = makeButton("Pin", tip: "Keep window on top (pinned)", action: #selector(toggleAlwaysOnTop))
+        pinBtn.setButtonType(.pushOnPushOff)
+        pinBtn.state = alwaysOnTop ? .on : .off
+        self.pinBtn = pinBtn
         let srcBtn = makeButton("Source", tip: "Toggle HTML source view", action: #selector(toggleSource))
         self.sourceBtn = srcBtn
         let folderBtn = makeButton("Folder", tip: "Open containing folder in Finder (⇧⌘R)", action: #selector(revealInFolder))
         let browserBtn = makeButton("Browser ↗", tip: "Open live page in system browser", action: #selector(openInBrowser))
 
-        for v in [backBtn, fwdBtn, reloadBtn, label, zoomOutBtn, zoomText, zoomInBtn, srcBtn, folderBtn, browserBtn] {
+        for v in [backBtn, fwdBtn, reloadBtn, label, zoomOutBtn, zoomText, zoomInBtn, pinBtn, srcBtn, folderBtn, browserBtn] {
             stack.addArrangedSubview(v)
         }
         toolbar.addSubview(stack)
@@ -911,6 +919,7 @@ private final class InteractiveController: NSObject, NSApplicationDelegate, NSWi
         sourceBtn?.title = "Source"
         let displayTitle = title ?? server.htmlUrl.lastPathComponent
         window?.title = displayTitle
+        window?.level = alwaysOnTop ? .floating : .normal
         titleLabel?.stringValue = displayTitle
         webView?.pageZoom = 1.0
         zoomLabel?.stringValue = "100%"
@@ -918,12 +927,19 @@ private final class InteractiveController: NSObject, NSApplicationDelegate, NSWi
         presentWindow(forceFocus: true)
     }
 
-    private func closeOrHide() {
+    @objc private func closeOrHide() {
         if controlFile != nil {
             hideForReuse()
         } else {
             window?.close()
         }
+    }
+
+    @objc private func toggleAlwaysOnTop() {
+        alwaysOnTop.toggle()
+        window?.level = alwaysOnTop ? .floating : .normal
+        pinBtn?.state = alwaysOnTop ? .on : .off
+        pinBtn?.toolTip = alwaysOnTop ? "Keep window on top (pinned)" : "Float window on top"
     }
 
     private func hideForReuse() {
@@ -946,11 +962,19 @@ private final class InteractiveController: NSObject, NSApplicationDelegate, NSWi
         return b
     }
 
+    private func activateApp() {
+        if #available(macOS 14.0, *) {
+            NSApp.activate()
+        } else {
+            NSApp.activate(ignoringOtherApps: true)
+        }
+    }
+
     private func focusWebView() {
         guard !isHiddenIdle, let win = window, let wv = webView else { return }
-        if !win.isKeyWindow {
-            win.makeKeyAndOrderFront(nil)
-        }
+        win.level = alwaysOnTop ? .floating : .normal
+        win.orderFrontRegardless()
+        win.makeKeyAndOrderFront(nil)
         win.makeFirstResponder(wv)
         wv.evaluateJavaScript("window.focus();", completionHandler: nil)
     }
@@ -962,18 +986,23 @@ private final class InteractiveController: NSObject, NSApplicationDelegate, NSWi
             if NSApp.activationPolicy() != .regular {
                 NSApp.setActivationPolicy(.regular)
             }
-            NSRunningApplication.current.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
-            NSApp.activate(ignoringOtherApps: true)
-            win.makeKeyAndOrderFront(nil)
+            activateApp()
             focusWebView()
             // Re-assert keyboard focus after macOS finishes transitioning activation policy.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self] in
                 guard let self = self, !self.isHiddenIdle else { return }
-                NSApp.activate(ignoringOtherApps: true)
+                self.activateApp()
                 self.focusWebView()
             }
         }
         signalReadyIfNeeded()
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !isHiddenIdle {
+            presentWindow(forceFocus: true)
+        }
+        return true
     }
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
@@ -1086,7 +1115,9 @@ private final class InteractiveController: NSObject, NSApplicationDelegate, NSWi
         let appItem = NSMenuItem()
         mainMenu.addItem(appItem)
         let appMenu = NSMenu()
-        appMenu.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        let closeItem = NSMenuItem(title: "Close Window", action: #selector(closeOrHide), keyEquivalent: "w")
+        closeItem.target = self
+        appMenu.addItem(closeItem)
         appMenu.addItem(NSMenuItem.separator())
         appMenu.addItem(withTitle: "Quit Preview", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appItem.submenu = appMenu

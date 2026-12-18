@@ -12,6 +12,17 @@ import { h_flex, v_flex, TextView, Scrollbar, Editor } from "gpui-base";
 import { theme } from "herdr";
 import { fit, fitWidth, IDLE_MS } from "./model.js";
 
+const OVERLAY_CONTEXT = "HerdrPreviewOverlay";
+const CLOSE_ACTION = "herdr_preview::close";
+
+const overlayClosable = (el, act) =>
+  el
+    .key_context(OVERLAY_CONTEXT)
+    .on_action(CLOSE_ACTION, (_e, cx) => {
+      cx.stop_propagation();
+      act.close?.(cx);
+    });
+
 const icon = (name) => `mods/herdr-preview/${name}.svg`;
 const chrome = (name) => `mods/workspace-chrome/${name}.svg`;
 
@@ -262,7 +273,7 @@ export function viewer(ui) {
       ),
     )
     .child(button(t, "ro-open", "external", "Open in default app", (cx) => ui.act.openApp(cx)))
-    .child(button(t, "ro-close", "x", "Close (Esc)", (cx) => ui.act.close(cx)));
+    .child(button(t, "ro-close", "x", `Close (${ui.closeHint ?? "Esc"})`, (cx) => ui.act.close(cx)));
 
   const body = div()
     .id("ro-body")
@@ -283,14 +294,17 @@ export function viewer(ui) {
     );
 
   return sideButtons(
-    v_flex()
-      .id("ro-viewer")
-      .size_full()
-      .bg(t.background)
-      .text_color(t.foreground)
-      .text_size(12.5)
-      .track_focus(ui.handle)
-      .on_key_down((e, cx) => ui.act.key(e, cx)),
+    overlayClosable(
+      v_flex()
+        .id("ro-viewer")
+        .size_full()
+        .bg(t.background)
+        .text_color(t.foreground)
+        .text_size(12.5)
+        .track_focus(ui.handle)
+        .on_key_down((e, cx) => ui.act.key(e, cx)),
+      ui.act,
+    ),
     (d, cx) => ui.act.step(d, cx),
   )
     .child(bar)
@@ -470,7 +484,7 @@ export function markdownViewer(ui) {
       ),
     )
     .child(button(t, "ro-open", "external", "Open in default app", (cx) => ui.act.openApp(cx)))
-    .child(button(t, "ro-close", "x", "Close (Esc)", (cx) => ui.act.close(cx)));
+    .child(button(t, "ro-close", "x", `Close (${ui.closeHint ?? "Esc"})`, (cx) => ui.act.close(cx)));
 
   let body;
   if (ui.mode === "source" && ui.sourceEditor) {
@@ -518,14 +532,17 @@ export function markdownViewer(ui) {
       .child(Scrollbar.vertical("ro-md-scroll").absolute().inset_0());
   }
 
-  return v_flex()
-    .id("ro-markdown")
-    .size_full()
-    .bg(t.background)
-    .text_color(t.foreground)
-    .text_size(12.5)
-    .track_focus(ui.handle)
-    .on_key_down((e, cx) => ui.act.key(e, cx))
+  return overlayClosable(
+    v_flex()
+      .id("ro-markdown")
+      .size_full()
+      .bg(t.background)
+      .text_color(t.foreground)
+      .text_size(12.5)
+      .track_focus(ui.handle)
+      .on_key_down((e, cx) => ui.act.key(e, cx)),
+    ui.act,
+  )
     .child(bar)
     .child(body);
 }
@@ -617,7 +634,7 @@ export function htmlViewer(ui) {
     .child(button(t, "ro-html-browser", "external", "Open in system default browser", (cx) => ui.act.openApp(cx), "Browser"))
     .child(button(t, "ro-copy", "copy", "Copy HTML source", (cx) => ui.act.copyText(cx)))
     .child(button(t, "ro-save", "download", "Save HTML to Downloads", (cx) => ui.act.save(cx)))
-    .child(button(t, "ro-close", "x", "Close (Esc)", (cx) => ui.act.close(cx)));
+    .child(button(t, "ro-close", "x", `Close (${ui.closeHint ?? "Esc"})`, (cx) => ui.act.close(cx)));
 
   let body;
   if (ui.mode === "source" && ui.sourceEditor) {
@@ -726,14 +743,17 @@ export function htmlViewer(ui) {
       .child(Scrollbar.vertical("ro-html-reader-scroll").absolute().inset_0());
   }
 
-  return v_flex()
-    .id("ro-html-viewer")
-    .size_full()
-    .bg(t.background)
-    .text_color(t.foreground)
-    .text_size(12.5)
-    .track_focus(ui.handle)
-    .on_key_down((e, cx) => ui.act.key(e, cx))
+  return overlayClosable(
+    v_flex()
+      .id("ro-html-viewer")
+      .size_full()
+      .bg(t.background)
+      .text_color(t.foreground)
+      .text_size(12.5)
+      .track_focus(ui.handle)
+      .on_key_down((e, cx) => ui.act.key(e, cx)),
+    ui.act,
+  )
     .child(bar)
     .when(Boolean(p.snapshotNote), (el) =>
       el.child(
@@ -805,20 +825,23 @@ export function codeViewer(ui) {
       ),
     )
     .child(button(t, "ro-open", "external", "Open in default app", (cx) => ui.act.openApp(cx)))
-    .child(button(t, "ro-close", "x", "Close (Esc)", (cx) => ui.act.close(cx)));
+    .child(button(t, "ro-close", "x", `Close (${ui.closeHint ?? "Esc"})`, (cx) => ui.act.close(cx)));
 
   const body = ui.codeEditor
     ? Editor.new(ui.codeEditor).font_family(ui.fontFamily).text_size(ui.fontSize).flex_1().min_h(0).w_full()
     : div().p(16).text_color(t.dim).child("Unable to display editor.");
 
-  return v_flex()
-    .id("ro-code-viewer")
-    .size_full()
-    .bg(t.background)
-    .text_color(t.foreground)
-    .text_size(12.5)
-    .track_focus(ui.handle)
-    .on_key_down((e, cx) => ui.act.key(e, cx))
+  return overlayClosable(
+    v_flex()
+      .id("ro-code-viewer")
+      .size_full()
+      .bg(t.background)
+      .text_color(t.foreground)
+      .text_size(12.5)
+      .track_focus(ui.handle)
+      .on_key_down((e, cx) => ui.act.key(e, cx)),
+    ui.act,
+  )
     .child(bar)
     .child(body);
 }
@@ -831,16 +854,19 @@ export const MENU_ROW = 31;
 export function menu(ui) {
   const t = theme();
   const list = ui.items;
-  return v_flex()
-    .id("ro-menu")
-    .track_focus(ui.handle)
-    .size_full()
-    .min_h(0)
-    .overflow_y_scroll()
-    .p(5)
-    .bg(t.popover)
-    .text_size(12.8)
-    .on_key_down((e, cx) => ui.act.key(e, cx))
+  return overlayClosable(
+    v_flex()
+      .id("ro-menu")
+      .track_focus(ui.handle)
+      .size_full()
+      .min_h(0)
+      .overflow_y_scroll()
+      .p(5)
+      .bg(t.popover)
+      .text_size(12.8)
+      .on_key_down((e, cx) => ui.act.key(e, cx)),
+    ui.act,
+  )
     .when(Boolean(ui.heading), (el) =>
       el.child(div().flex_none().px(9).py(7).font_semibold().text_color(t.foreground).truncate().child(ui.heading)),
     )
@@ -947,7 +973,7 @@ export function gallery(ui) {
         .child(div().min_w(0).truncate().text_size(11.5).text_color(t.dim).tooltip(ui.from).child(ui.status)),
     )
     .child(button(t, "ro-reload", "refresh", "Look again (R)", (cx) => ui.act.reload(cx)))
-    .child(button(t, "ro-close", "x", "Close (Esc)", (cx) => ui.act.close(cx)));
+    .child(button(t, "ro-close", "x", `Close (${ui.closeHint ?? "Esc"})`, (cx) => ui.act.close(cx)));
 
   const body = div()
     .flex_1()
@@ -965,14 +991,17 @@ export function gallery(ui) {
     .child(Scrollbar.vertical("ro-gallery-body").absolute().inset_0());
 
   return sideButtons(
-    v_flex()
-      .id("ro-gallery")
-      .size_full()
-      .bg(t.background)
-      .text_color(t.foreground)
-      .text_size(12.5)
-      .track_focus(ui.handle)
-      .on_key_down((e, cx) => ui.act.key(e, cx)),
+    overlayClosable(
+      v_flex()
+        .id("ro-gallery")
+        .size_full()
+        .bg(t.background)
+        .text_color(t.foreground)
+        .text_size(12.5)
+        .track_focus(ui.handle)
+        .on_key_down((e, cx) => ui.act.key(e, cx)),
+      ui.act,
+    ),
     (d, cx) => ui.act.step(d, cx),
   )
     .child(bar)
@@ -1029,15 +1058,18 @@ export function forwardsList(ui) {
       .child(button(t, `fw-open-${r.port}`, "external", `Open localhost:${r.port}`, (cx) => ui.act.open(r, cx)))
       .child(button(t, `fw-stop-${r.port}`, "x", "Stop this forward", (cx) => ui.act.stop(r, cx))),
   );
-  return v_flex()
-    .id("ro-forwards")
-    .w_full()
-    .p(5)
-    .bg(t.popover)
-    .text_size(12.5)
-    .text_color(t.foreground)
-    .track_focus(ui.handle)
-    .on_key_down((e, cx) => ui.act.key(e, cx))
+  return overlayClosable(
+    v_flex()
+      .id("ro-forwards")
+      .w_full()
+      .p(5)
+      .bg(t.popover)
+      .text_size(12.5)
+      .text_color(t.foreground)
+      .track_focus(ui.handle)
+      .on_key_down((e, cx) => ui.act.key(e, cx)),
+    ui.act,
+  )
     .child(
       div()
         .px(8)

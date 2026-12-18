@@ -795,8 +795,23 @@ export async function sweepCache(days = 3) {
   await exec("/usr/bin/find", [bundlesDir(), "-mindepth", "1", "-maxdepth", "1", "-type", "d", "-mtime", `+${d}`, "-exec", "/bin/rm", "-rf", "{}", "+"], { timeout: 10_000 }).catch(() => {});
 }
 
+const HTML_APP_PLIST = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleExecutable</key><string>html-render</string>
+  <key>CFBundleIdentifier</key><string>dev.herdr.preview</string>
+  <key>CFBundleName</key><string>Herdr Preview</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>1.0</string>
+  <key>NSHighResolutionCapable</key><true/>
+</dict>
+</plist>
+`;
+
 let compilePromise = null;
 let verifiedHtmlBin = null;
+let verifiedHtmlApp = null;
 export async function ensureHtmlRenderBin() {
   const src = `${appHome()}/mods/${MOD}/html-render.swift`;
   const bin = `${binDir()}/html-render`;
@@ -821,11 +836,36 @@ export async function ensureHtmlRenderBin() {
       throw new Error("Couldn't install html-render binary");
     }
     verifiedHtmlBin = bin;
+    verifiedHtmlApp = null;
     return bin;
   })().finally(() => {
     compilePromise = null;
   });
   return compilePromise;
+}
+
+async function ensureHtmlRenderApp() {
+  const appPath = `${binDir()}/HerdrPreview.app`;
+  const appExec = `${appPath}/Contents/MacOS/html-render`;
+  if (verifiedHtmlApp === appPath && (await fs.exists(appExec).catch(() => false))) return appPath;
+  const bin = await ensureHtmlRenderBin();
+  const plistPath = `${appPath}/Contents/Info.plist`;
+  await fs.mkdir(`${appPath}/Contents/MacOS`, { recursive: true });
+  const sync = await exec("/bin/sh", ["-c", '[ -x "$2" ] && [ ! "$1" -nt "$2" ] || cp -f "$1" "$2"', "sh", bin, appExec], {
+    timeout: 5000,
+  }).catch(() => null);
+  if (sync?.code !== 0) return null;
+  if (!(await fs.exists(plistPath).catch(() => false))) {
+    await fs.writeFile(plistPath, HTML_APP_PLIST).catch(() => {});
+  }
+  verifiedHtmlApp = appPath;
+  return appPath;
+}
+
+function bringHtmlAppToFront(appPath) {
+  if (!appPath) return;
+  // LaunchServices activation guarantees true foreground keyboard focus on macOS 14+ without Accessibility permission.
+  exec("/usr/bin/open", ["-a", appPath], { timeout: 3000 }).catch(() => {});
 }
 
 let resolvedHcBin = null;
@@ -908,8 +948,9 @@ export async function runHtmlSnapshot(bin, args, timeoutMs = HTML_SNAPSHOT_TIMEO
 export async function openHtmlInteractiveWindow(localHtml, title, baseDir, opts = {}) {
   const hcBin = opts.remoteMachine && opts.remoteRoot ? await findHcBin() : null;
   const controlFile = `${dataDir()}/html-window.ctrl`;
+  const appPath = `${binDir()}/HerdrPreview.app`;
 
-  // Ultra-fast warm path via in-process TCP net.connect (< 2ms, zero subprocesses!)
+  // Ultra-fast warm path via in-process TCP net.connect (< 2ms) + LaunchServices foreground focus.
   const payload = JSON.stringify({
     htmlPath: localHtml,
     title: title || undefined,
@@ -930,6 +971,10 @@ export async function openHtmlInteractiveWindow(localHtml, title, baseDir, opts 
   if (ctrlPort > 1024 && ctrlPort < 65536) {
     if (await postWarmOpen(ctrlPort, payload)) {
       cachedCtrlPort = ctrlPort;
+      if (verifiedHtmlApp === appPath || (await fs.exists(`${appPath}/Contents/MacOS/html-render`).catch(() => false))) {
+        verifiedHtmlApp = appPath;
+        bringHtmlAppToFront(appPath);
+      }
       return true;
     }
     cachedCtrlPort = 0;
@@ -940,6 +985,10 @@ export async function openHtmlInteractiveWindow(localHtml, title, baseDir, opts 
       if (freshPort > 1024 && freshPort < 65536 && freshPort !== ctrlPort) {
         if (await postWarmOpen(freshPort, payload)) {
           cachedCtrlPort = freshPort;
+          if (verifiedHtmlApp === appPath || (await fs.exists(`${appPath}/Contents/MacOS/html-render`).catch(() => false))) {
+            verifiedHtmlApp = appPath;
+            bringHtmlAppToFront(appPath);
+          }
           return true;
         }
       }
@@ -948,7 +997,8 @@ export async function openHtmlInteractiveWindow(localHtml, title, baseDir, opts 
     }
   }
 
-  const bin = await ensureHtmlRenderBin();
+  const readyApp = await ensureHtmlRenderApp();
+  const bin = readyApp ? `${readyApp}/Contents/MacOS/html-render` : await ensureHtmlRenderBin();
   const args = ["--window", localHtml];
   if (title) args.push("--title", title);
   if (baseDir) args.push("--base-dir", baseDir);
@@ -965,9 +1015,16 @@ export async function openHtmlInteractiveWindow(localHtml, title, baseDir, opts 
     args.push("--ready-file", readyFile);
   }
 
-  const detach = 'bin=$1; shift; /usr/bin/env -u __CFBundleIdentifier "$bin" "$@" </dev/null >/dev/null 2>&1 &';
-  const r = await exec("/bin/sh", ["-c", detach, "sh", bin, ...args], { timeout: 5000 }).catch(() => null);
-  if (r?.code !== 0) return false;
+  let launched = false;
+  if (readyApp) {
+    const rApp = await exec("/usr/bin/open", ["-n", "-a", readyApp, "--args", ...args], { timeout: 5000 }).catch(() => null);
+    launched = rApp?.code === 0;
+  }
+  if (!launched) {
+    const detach = 'bin=$1; shift; /usr/bin/env -u __CFBundleIdentifier "$bin" "$@" </dev/null >/dev/null 2>&1 &';
+    const r = await exec("/bin/sh", ["-c", detach, "sh", bin, ...args], { timeout: 5000 }).catch(() => null);
+    if (r?.code !== 0) return false;
+  }
 
   if (readyFile) {
     const deadline = Date.now() + 4500;
@@ -987,6 +1044,7 @@ export async function openHtmlInteractiveWindow(localHtml, title, baseDir, opts 
       const ctrlText = await fs.readFile(controlFile, "utf8");
       cachedCtrlPort = Number(ctrlText.trim().split(/\s+/)[0]) || 0;
     } catch {}
+    if (ready && readyApp) bringHtmlAppToFront(readyApp);
     return ready;
   }
   return true;
