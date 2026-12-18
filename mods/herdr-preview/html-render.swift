@@ -817,6 +817,10 @@ private final class InteractiveController: NSObject, NSApplicationDelegate, NSWi
     var pinBtn: NSButton?
     var dockBtn: NSButton?
     var alwaysOnTop = true
+    var dockAutoFit = true
+    var fitRefW: CGFloat = 0
+    var fitRefH: CGFloat = 0
+    var fitMeasureGen: Int = 0
     var showingSource = false
     var signaledReady = false
     var isHiddenIdle = false
@@ -941,6 +945,7 @@ private final class InteractiveController: NSObject, NSApplicationDelegate, NSWi
                 root.frame = NSRect(origin: .zero, size: target.size)
                 webView?.frame = root.bounds
             }
+            applyCurrentFitZoom()
         }
         if let layer = dockRoot?.layer {
             layer.cornerRadius = spec.cornerRadius
@@ -976,6 +981,7 @@ private final class InteractiveController: NSObject, NSApplicationDelegate, NSWi
             startDockTracking()
             lastDockFrame = .zero
             syncDockPosition(reorder: true)
+            applyCurrentFitZoom()
             writeDockState("docked")
         } else {
             stopDockTracking()
@@ -991,6 +997,7 @@ private final class InteractiveController: NSObject, NSApplicationDelegate, NSWi
             }
             dockBtn?.isHidden = (dockSpec == nil)
             NSApp.setActivationPolicy(.regular)
+            applyCurrentFitZoom()
             writeDockState("floating")
         }
     }
@@ -1024,6 +1031,14 @@ private final class InteractiveController: NSObject, NSApplicationDelegate, NSWi
                 return
             case "toggleSource":
                 toggleSource()
+                return
+            case "toggleFit":
+                dockAutoFit.toggle()
+                if dockAutoFit && fitRefW <= 0 {
+                    measureAndApplyFitZoom()
+                } else {
+                    applyCurrentFitZoom()
+                }
                 return
             case "folder":
                 revealInFolder()
@@ -1278,6 +1293,10 @@ private final class InteractiveController: NSObject, NSApplicationDelegate, NSWi
         server.reconfigure(common: common)
         customTitle = title
         showingSource = false
+        dockAutoFit = true
+        fitRefW = 0
+        fitRefH = 0
+        fitMeasureGen += 1
         sourceBtn?.title = "Source"
         let displayTitle = title ?? server.htmlUrl.lastPathComponent
         floatingWindow?.title = displayTitle
@@ -1398,6 +1417,119 @@ private final class InteractiveController: NSObject, NSApplicationDelegate, NSWi
         }
     }
 
+    private func currentWebViewportSize() -> CGSize {
+        if isDocked, let spec = dockSpec, spec.width >= 120, spec.height >= 120 {
+            return CGSize(width: spec.width, height: spec.height)
+        }
+        if let wv = webView, wv.bounds.width >= 120, wv.bounds.height >= 120 {
+            return wv.bounds.size
+        }
+        return CGSize(width: 1120, height: 722)
+    }
+
+    private func applyCurrentFitZoom() {
+        guard let wv = webView else { return }
+        if showingSource || !dockAutoFit || (!isDocked && fitRefW <= 0) {
+            if !isDocked && !showingSource {
+                // In floating mode, keep user's manual zoom unless auto-fit shrinks an oversized fixed canvas.
+                if dockAutoFit && fitRefW > 0 {
+                    let vp = currentWebViewportSize()
+                    var scale = vp.width / fitRefW
+                    if fitRefH > 0 { scale = min(scale, vp.height / fitRefH) }
+                    let target = min(1.0, max(0.2, scale))
+                    wv.pageZoom = target
+                    zoomLabel?.stringValue = "\(Int(round(target * 100)))%"
+                    return
+                }
+            }
+            wv.pageZoom = 1.0
+            zoomLabel?.stringValue = "100%"
+            return
+        }
+        guard fitRefW > 0 else {
+            wv.pageZoom = 1.0
+            zoomLabel?.stringValue = "100%"
+            return
+        }
+        let vp = currentWebViewportSize()
+        var scale = vp.width / fitRefW
+        if fitRefH > 0 {
+            scale = min(scale, vp.height / fitRefH)
+        }
+        let target = min(1.0, max(0.2, scale))
+        wv.pageZoom = target
+        zoomLabel?.stringValue = "\(Int(round(target * 100)))%"
+    }
+
+    private func measureAndApplyFitZoom() {
+        guard !isHiddenIdle, !showingSource, let wv = webView else { return }
+        let gen = fitMeasureGen
+        let prevZoom = wv.pageZoom
+        if abs(prevZoom - 1.0) > 0.001 {
+            wv.pageZoom = 1.0
+        }
+        let js = """
+        (function() {
+          var dpr = window.devicePixelRatio || 1;
+          var vw = window.innerWidth || 1, vh = window.innerHeight || 1;
+          var doc = document.documentElement, body = document.body;
+          var scrollW = Math.max(doc ? doc.scrollWidth : 0, body ? body.scrollWidth : 0);
+          var scrollH = Math.max(doc ? doc.scrollHeight : 0, body ? body.scrollHeight : 0);
+          var dSt = doc ? getComputedStyle(doc) : null;
+          var bSt = body ? getComputedStyle(body) : null;
+          var overflowHidden = (dSt && dSt.overflow === 'hidden') || (bSt && bSt.overflow === 'hidden');
+          var refW = 0, refH = 0;
+          var canvases = document.querySelectorAll('canvas');
+          var bestArea = 0;
+          for (var i = 0; i < canvases.length; i++) {
+            var c = canvases[i];
+            var cw = c.width || 0, ch = c.height || 0;
+            var r = c.getBoundingClientRect();
+            var area = Math.max(cw * ch, r.width * r.height);
+            if (area > bestArea && cw > 0 && ch > 0) {
+              bestArea = area;
+              var p = c.parentElement;
+              var pMaxW = 0, pMaxH = 0;
+              while (p && p !== body && p !== doc) {
+                var ps = getComputedStyle(p);
+                var mw = parseFloat(ps.maxWidth), mh = parseFloat(ps.maxHeight);
+                if (isFinite(mw) && mw > 0 && (!pMaxW || mw < pMaxW)) pMaxW = mw;
+                if (isFinite(mh) && mh > 0 && (!pMaxH || mh < pMaxH)) pMaxH = mh;
+                p = p.parentElement;
+              }
+              if (pMaxW >= 200 && pMaxH >= 120) {
+                refW = pMaxW;
+                refH = pMaxH;
+              } else {
+                var isDprScaled = Math.abs(cw - r.width * dpr) <= 4 && Math.abs(ch - r.height * dpr) <= 4;
+                if (!isDprScaled && cw >= 200 && ch >= 120) {
+                  refW = cw;
+                  refH = ch;
+                }
+              }
+            }
+          }
+          if (refW <= 0 && scrollW > vw + 4) {
+            refW = scrollW;
+            refH = overflowHidden && scrollH > vh + 4 ? scrollH : 0;
+          }
+          return [refW, refH];
+        })()
+        """
+        wv.evaluateJavaScript(js) { [weak self] result, _ in
+            guard let self = self, !self.isHiddenIdle, gen == self.fitMeasureGen else { return }
+            if let arr = result as? [NSNumber], arr.count >= 2 {
+                let rw = CGFloat(truncating: arr[0])
+                let rh = CGFloat(truncating: arr[1])
+                if rw > 0 {
+                    self.fitRefW = rw
+                    self.fitRefH = rh
+                }
+            }
+            self.applyCurrentFitZoom()
+        }
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard !isHiddenIdle else { return }
         if !showingSource, let pageTitle = webView.title, !pageTitle.isEmpty {
@@ -1407,6 +1539,14 @@ private final class InteractiveController: NSObject, NSApplicationDelegate, NSWi
             titleLabel?.stringValue = full
         }
         presentWindow(forceFocus: !isDocked)
+        if !showingSource {
+            measureAndApplyFitZoom()
+            let gen = fitMeasureGen
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                guard let self = self, !self.isHiddenIdle, gen == self.fitMeasureGen, self.fitRefW <= 0 else { return }
+                self.measureAndApplyFitZoom()
+            }
+        }
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
@@ -1434,18 +1574,21 @@ private final class InteractiveController: NSObject, NSApplicationDelegate, NSWi
 
     @objc private func zoomIn() {
         guard let wv = webView else { return }
+        dockAutoFit = false
         wv.pageZoom = min(4.0, wv.pageZoom + 0.15)
         zoomLabel?.stringValue = "\(Int(round(wv.pageZoom * 100)))%"
     }
 
     @objc private func zoomOut() {
         guard let wv = webView else { return }
+        dockAutoFit = false
         wv.pageZoom = max(0.3, wv.pageZoom - 0.15)
         zoomLabel?.stringValue = "\(Int(round(wv.pageZoom * 100)))%"
     }
 
     @objc private func zoomReset() {
         guard let wv = webView else { return }
+        dockAutoFit = false
         wv.pageZoom = 1.0
         zoomLabel?.stringValue = "100%"
     }
@@ -1455,6 +1598,8 @@ private final class InteractiveController: NSObject, NSApplicationDelegate, NSWi
         showingSource.toggle()
         sourceBtn?.title = showingSource ? "Preview" : "Source"
         if showingSource {
+            wv.pageZoom = 1.0
+            zoomLabel?.stringValue = "100%"
             wv.load(URLRequest(url: URL(string: "http://127.0.0.1:\(server.port)/__herdr_source__")!))
         } else {
             wv.load(URLRequest(url: server.entryURL))
@@ -1470,6 +1615,12 @@ private final class InteractiveController: NSObject, NSApplicationDelegate, NSWi
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    func windowDidResize(_ notification: Notification) {
+        if !isDocked && !isHiddenIdle && dockAutoFit && fitRefW > 0 {
+            applyCurrentFitZoom()
+        }
+    }
 
     func windowDidBecomeKey(_ notification: Notification) {
         if !isHiddenIdle, let wv = webView, window?.firstResponder !== wv {

@@ -523,6 +523,9 @@ export class FilesController {
     if (action === "toggleSource") {
       this.web = { ...this.web, source: !this.web.source };
       cx?.notify();
+    } else if (action === "toggleFit") {
+      this.web = { ...this.web, fit: this.web.fit === false };
+      cx?.notify();
     }
     host.sendHtmlDock({ action }).catch(() => {});
   }
@@ -590,7 +593,7 @@ export class FilesController {
     if (Date.now() - (request.time ?? 0) > m.REQUEST_TTL) return false;
 
     this.clearFile();
-    this.web = { ...request, source: false };
+    this.web = { ...request, source: false, fit: true };
     this.webLaunchedId = null;
     this.lastDockPayloadKey = null;
     if (cx && this.webSlot) this.syncDockedWeb(cx, { open: true });
@@ -915,6 +918,15 @@ export class FilesController {
                 ),
             )
             .child(hdrBtn("web-reload", "refresh", "Reload page", (cx) => this.webAction("reload", cx)))
+            .child(
+              hdrBtn(
+                "web-fit",
+                "fit",
+                w.fit !== false ? "Aspect-fit scaling ON (click for 1:1)" : "1:1 scale (click for Aspect-fit)",
+                (cx) => this.webAction("toggleFit", cx),
+                w.fit !== false,
+              ),
+            )
             .child(
               hdrBtn(
                 "web-source",
