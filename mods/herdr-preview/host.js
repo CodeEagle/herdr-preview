@@ -910,13 +910,13 @@ function logPerf(entry) {
 }
 
 let cachedCtrlPort = 0;
-async function postWarmOpen(port, payload) {
+async function postHtmlControl(port, path, payload) {
   let sock = null;
   try {
     sock = await net.connect("127.0.0.1", port);
     const bodyBytes = m.encodeUtf8(payload).length;
     const req =
-      `POST /__herdr_open__ HTTP/1.1\r\n` +
+      `POST ${path} HTTP/1.1\r\n` +
       `Host: 127.0.0.1:${port}\r\n` +
       `Content-Type: application/json\r\n` +
       `Content-Length: ${bodyBytes}\r\n` +
@@ -934,6 +934,48 @@ async function postWarmOpen(port, payload) {
   }
 }
 
+export const htmlDockStateFile = () => `${dataDir()}/html-dock.state`;
+
+export async function readHtmlDockState() {
+  try {
+    return (await fs.readFile(htmlDockStateFile(), "utf8")).trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+export async function sendHtmlDock(obj) {
+  const controlFile = `${dataDir()}/html-window.ctrl`;
+  const payload = JSON.stringify({ ...obj, dockStateFile: htmlDockStateFile() });
+  let port = cachedCtrlPort;
+  if (!(port > 1024 && port < 65536)) {
+    try {
+      const txt = await fs.readFile(controlFile, "utf8");
+      port = Number(txt.trim().split(/\s+/)[0]) || 0;
+    } catch {
+      port = 0;
+    }
+  }
+  if (port > 1024 && port < 65536) {
+    if (await postHtmlControl(port, "/__herdr_dock__", payload)) {
+      cachedCtrlPort = port;
+      return true;
+    }
+    cachedCtrlPort = 0;
+    try {
+      const txt = await fs.readFile(controlFile, "utf8");
+      const fresh = Number(txt.trim().split(/\s+/)[0]) || 0;
+      if (fresh > 1024 && fresh < 65536 && fresh !== port) {
+        if (await postHtmlControl(fresh, "/__herdr_dock__", payload)) {
+          cachedCtrlPort = fresh;
+          return true;
+        }
+      }
+    } catch {}
+  }
+  return false;
+}
+
 export async function runHtmlSnapshot(bin, args, timeoutMs = HTML_SNAPSHOT_TIMEOUT_MS) {
   const cleanExec = 'bin=$1; shift; exec /usr/bin/env -u __CFBundleIdentifier "$bin" "$@" </dev/null >/dev/null 2>&1';
   const r = await exec("/bin/sh", ["-c", cleanExec, "sh", bin, ...args], { timeout: timeoutMs }).catch(() => null);
@@ -948,9 +990,11 @@ export async function runHtmlSnapshot(bin, args, timeoutMs = HTML_SNAPSHOT_TIMEO
 export async function openHtmlInteractiveWindow(localHtml, title, baseDir, opts = {}) {
   const hcBin = opts.remoteMachine && opts.remoteRoot ? await findHcBin() : null;
   const controlFile = `${dataDir()}/html-window.ctrl`;
+  const dockStateFile = htmlDockStateFile();
   const appPath = `${binDir()}/HerdrPreview.app`;
+  const isDocked = Boolean(opts.dock && opts.dock.width >= 120 && opts.dock.height >= 120);
 
-  // Ultra-fast warm path via in-process TCP net.connect (< 2ms) + LaunchServices foreground focus.
+  // Ultra-fast warm path via in-process TCP net.connect (< 2ms).
   const payload = JSON.stringify({
     htmlPath: localHtml,
     title: title || undefined,
@@ -958,6 +1002,8 @@ export async function openHtmlInteractiveWindow(localHtml, title, baseDir, opts 
     remoteMachine: opts.remoteMachine || undefined,
     remoteRoot: opts.remoteRoot || undefined,
     hcBin: hcBin || undefined,
+    dock: isDocked ? opts.dock : undefined,
+    dockStateFile,
   });
   let ctrlPort = cachedCtrlPort;
   if (!(ctrlPort > 1024 && ctrlPort < 65536)) {
@@ -969,9 +1015,9 @@ export async function openHtmlInteractiveWindow(localHtml, title, baseDir, opts 
     }
   }
   if (ctrlPort > 1024 && ctrlPort < 65536) {
-    if (await postWarmOpen(ctrlPort, payload)) {
+    if (await postHtmlControl(ctrlPort, "/__herdr_open__", payload)) {
       cachedCtrlPort = ctrlPort;
-      if (verifiedHtmlApp === appPath || (await fs.exists(`${appPath}/Contents/MacOS/html-render`).catch(() => false))) {
+      if (!isDocked && (verifiedHtmlApp === appPath || (await fs.exists(`${appPath}/Contents/MacOS/html-render`).catch(() => false)))) {
         verifiedHtmlApp = appPath;
         bringHtmlAppToFront(appPath);
       }
@@ -983,9 +1029,9 @@ export async function openHtmlInteractiveWindow(localHtml, title, baseDir, opts 
       const ctrlText = await fs.readFile(controlFile, "utf8");
       const freshPort = Number(ctrlText.trim().split(/\s+/)[0]) || 0;
       if (freshPort > 1024 && freshPort < 65536 && freshPort !== ctrlPort) {
-        if (await postWarmOpen(freshPort, payload)) {
+        if (await postHtmlControl(freshPort, "/__herdr_open__", payload)) {
           cachedCtrlPort = freshPort;
-          if (verifiedHtmlApp === appPath || (await fs.exists(`${appPath}/Contents/MacOS/html-render`).catch(() => false))) {
+          if (!isDocked && (verifiedHtmlApp === appPath || (await fs.exists(`${appPath}/Contents/MacOS/html-render`).catch(() => false)))) {
             verifiedHtmlApp = appPath;
             bringHtmlAppToFront(appPath);
           }
@@ -1005,8 +1051,17 @@ export async function openHtmlInteractiveWindow(localHtml, title, baseDir, opts 
   if (opts.remoteMachine && opts.remoteRoot && hcBin) {
     args.push("--remote-machine", opts.remoteMachine, "--remote-root", opts.remoteRoot, "--hc-bin", hcBin);
   }
+  if (isDocked) {
+    args.push(
+      "--dock-width", String(Math.round(opts.dock.width)),
+      "--dock-height", String(Math.round(opts.dock.height)),
+      "--dock-right", String(Math.round(opts.dock.rightInset ?? 8)),
+      "--dock-bottom", String(Math.round(opts.dock.bottomInset ?? 8)),
+      "--dock-radius", String(Math.round(opts.dock.cornerRadius ?? 11)),
+    );
+  }
   const pidFile = `${dataDir()}/html-window.pid`;
-  args.push("--pid-file", pidFile, "--control-file", controlFile);
+  args.push("--pid-file", pidFile, "--control-file", controlFile, "--dock-state-file", dockStateFile);
 
   let readyFile = null;
   if (opts.waitReady) {
@@ -1017,7 +1072,8 @@ export async function openHtmlInteractiveWindow(localHtml, title, baseDir, opts 
 
   let launched = false;
   if (readyApp) {
-    const rApp = await exec("/usr/bin/open", ["-n", "-a", readyApp, "--args", ...args], { timeout: 5000 }).catch(() => null);
+    const openArgs = isDocked ? ["-g", "-n", "-a", readyApp, "--args", ...args] : ["-n", "-a", readyApp, "--args", ...args];
+    const rApp = await exec("/usr/bin/open", openArgs, { timeout: 5000 }).catch(() => null);
     launched = rApp?.code === 0;
   }
   if (!launched) {
@@ -1044,7 +1100,7 @@ export async function openHtmlInteractiveWindow(localHtml, title, baseDir, opts 
       const ctrlText = await fs.readFile(controlFile, "utf8");
       cachedCtrlPort = Number(ctrlText.trim().split(/\s+/)[0]) || 0;
     } catch {}
-    if (ready && readyApp) bringHtmlAppToFront(readyApp);
+    if (ready && readyApp && !isDocked) bringHtmlAppToFront(readyApp);
     return ready;
   }
   return true;
@@ -1797,10 +1853,43 @@ export async function openFile(machine, path, extra = {}, current = () => true, 
     if (!current()) return;
     throwIfCancelled(loadId);
 
-    // Primary path: open a real live interactive WKWebView window served over ephemeral 127.0.0.1 HTTP
+    // Primary path on macOS: dock live interactive WKWebView into the right sidebar (like Codex!)
+    // when the layout has a right Files panel, or open as a floating always-on-top window otherwise.
     if (!extra.preferOverlay) {
       const label = machine ? `${m.baseName(path)} · ${machine}` : m.baseName(path);
       const liveTitle = files.title && files.title !== m.baseName(path) ? `${files.title} — ${label}` : label;
+      const here = shared("layout");
+      const activeSpace = spaces().find((s) => s.active)?.id ?? extra.space ?? null;
+      if (!extra.forceWindow && here && hasFilesPanelInLayout()) {
+        const reqId = makeJobId();
+        const root = layout();
+        const panelNode = findNode(root, "panel");
+        const curPx = Number(panelNode?.size?.px) || 0;
+        setShared(m.OPEN_WEB_KEY, {
+          id: reqId,
+          time: Date.now(),
+          layout: here,
+          space: activeSpace,
+          name: m.baseName(path),
+          title: liveTitle,
+          path,
+          localHtml: files.localHtml,
+          baseDir: files.baseDir,
+          remoteMachine: machine ?? null,
+          remoteRoot: files.remoteRoot ?? null,
+        });
+        signalCodeReady();
+        run("layout.select", { stack: "panel-body", child: "files" });
+        run("layout.show", { id: "panel" });
+        if (curPx > 0 && curPx < 480) {
+          run("layout.resize", { id: "panel", px: 520 });
+        }
+        finishLoad(loadId);
+        const tOpen = Date.now();
+        logPerf(`html-dock ${machine ?? "local"}:${m.baseName(path)} handoff=${clickAge}ms prep=${tPrep - t0}ms open=${tOpen - tPrep}ms total=${tOpen - (extra.clickedAt || t0)}ms hit=${files.text === null}`);
+        return;
+      }
+
       const openedLive = await openHtmlInteractiveWindow(files.localHtml, liveTitle, files.baseDir, {
         remoteMachine: machine ?? null,
         remoteRoot: files.remoteRoot ?? null,

@@ -4,6 +4,7 @@
 // so ES modules, fetch(), Canvas/rAF, WebGL, WASM, and relative paths work identically to a browser.
 
 import Cocoa
+import CoreGraphics
 import Darwin
 import WebKit
 
@@ -20,9 +21,18 @@ private struct CommonOpts {
     let hcBin: String?
 }
 
+private struct DockSpec {
+    var width: CGFloat
+    var height: CGFloat
+    var rightInset: CGFloat
+    var bottomInset: CGFloat
+    var visible: Bool
+    var cornerRadius: CGFloat
+}
+
 private enum Mode {
     case snapshot(common: CommonOpts, outPng: String, width: CGFloat, maxHeight: CGFloat)
-    case window(common: CommonOpts, title: String?, readyFile: String?, pidFile: String?, controlFile: String?)
+    case window(common: CommonOpts, title: String?, readyFile: String?, pidFile: String?, controlFile: String?, dock: DockSpec?, dockStateFile: String?)
 }
 
 private func parseArgs() -> Mode {
@@ -81,6 +91,12 @@ private func parseArgs() -> Mode {
         var readyFile: String? = nil
         var pidFile: String? = nil
         var controlFile: String? = nil
+        var dockStateFile: String? = nil
+        var dockW: CGFloat? = nil
+        var dockH: CGFloat? = nil
+        var dockRight: CGFloat = 8
+        var dockBottom: CGFloat = 8
+        var dockRadius: CGFloat = 11
         var i = 2
         while i < args.count {
             switch args[i] {
@@ -99,6 +115,24 @@ private func parseArgs() -> Mode {
             case "--control-file":
                 guard i + 1 < args.count else { fail("Missing --control-file") }
                 controlFile = args[i + 1]; i += 2
+            case "--dock-state-file":
+                guard i + 1 < args.count else { fail("Missing --dock-state-file") }
+                dockStateFile = args[i + 1]; i += 2
+            case "--dock-width":
+                guard i + 1 < args.count, let v = Double(args[i + 1]), v >= 120 else { fail("Invalid --dock-width") }
+                dockW = CGFloat(v); i += 2
+            case "--dock-height":
+                guard i + 1 < args.count, let v = Double(args[i + 1]), v >= 120 else { fail("Invalid --dock-height") }
+                dockH = CGFloat(v); i += 2
+            case "--dock-right":
+                guard i + 1 < args.count, let v = Double(args[i + 1]), v >= 0 else { fail("Invalid --dock-right") }
+                dockRight = CGFloat(v); i += 2
+            case "--dock-bottom":
+                guard i + 1 < args.count, let v = Double(args[i + 1]), v >= 0 else { fail("Invalid --dock-bottom") }
+                dockBottom = CGFloat(v); i += 2
+            case "--dock-radius":
+                guard i + 1 < args.count, let v = Double(args[i + 1]), v >= 0 else { fail("Invalid --dock-radius") }
+                dockRadius = CGFloat(v); i += 2
             case "--remote-machine":
                 guard i + 1 < args.count else { fail("Missing --remote-machine") }
                 remoteMachine = args[i + 1]; i += 2
@@ -112,12 +146,17 @@ private func parseArgs() -> Mode {
                 fail("Unknown option: \(args[i])")
             }
         }
+        let dock: DockSpec? = (dockW != nil && dockH != nil)
+            ? DockSpec(width: dockW!, height: dockH!, rightInset: dockRight, bottomInset: dockBottom, visible: true, cornerRadius: dockRadius)
+            : nil
         return .window(
             common: CommonOpts(htmlPath: htmlPath, baseDir: baseDir, remoteMachine: remoteMachine, remoteRoot: remoteRoot, hcBin: hcBin),
             title: title,
             readyFile: readyFile,
             pidFile: pidFile,
-            controlFile: controlFile
+            controlFile: controlFile,
+            dock: dock,
+            dockStateFile: dockStateFile
         )
 
     default:
@@ -134,7 +173,8 @@ private final class LocalHTTPServer {
     var remoteMachine: String?
     var remoteRoot: String?
     var hcBin: String?
-    var onOpenRequest: ((CommonOpts, String?) -> Void)?
+    var onOpenRequest: ((CommonOpts, String?, DockSpec?, String?) -> Void)?
+    var onDockRequest: (([String: Any]) -> Void)?
     private(set) var port: UInt16 = 0
     private var listenFd: Int32 = -1
     private var stopped = false
@@ -322,7 +362,35 @@ private final class LocalHTTPServer {
                     hcBin: obj["hcBin"] as? String
                 )
                 let title = obj["title"] as? String
-                onOpenRequest?(common, title)
+                let dockStateFile = obj["dockStateFile"] as? String
+                var dock: DockSpec? = nil
+                if let d = obj["dock"] as? [String: Any],
+                   let w = (d["width"] as? NSNumber)?.doubleValue, w >= 120,
+                   let h = (d["height"] as? NSNumber)?.doubleValue, h >= 120 {
+                    dock = DockSpec(
+                        width: CGFloat(w),
+                        height: CGFloat(h),
+                        rightInset: CGFloat((d["rightInset"] as? NSNumber)?.doubleValue ?? 8),
+                        bottomInset: CGFloat((d["bottomInset"] as? NSNumber)?.doubleValue ?? 8),
+                        visible: (d["visible"] as? Bool) ?? true,
+                        cornerRadius: CGFloat((d["cornerRadius"] as? NSNumber)?.doubleValue ?? 11)
+                    )
+                }
+                onOpenRequest?(common, title, dock, dockStateFile)
+                sendResponse(fd, status: "200 OK", contentType: "application/json", body: Data("{\"ok\":true}".utf8), headOnly: false)
+            } else {
+                sendResponse(fd, status: "400 Bad Request", contentType: "text/plain; charset=utf-8", body: Data("Bad payload".utf8), headOnly: false)
+            }
+            return
+        }
+
+        // Control endpoint to update right-sidebar dock geometry or execute toolbar commands.
+        if method == "POST" && pathOnly == "/__herdr_dock__" {
+            let bodyStart = reqText.range(of: "\r\n\r\n")?.upperBound ?? reqText.range(of: "\n\n")?.upperBound
+            let bodyText = bodyStart.map { String(reqText[$0...]) } ?? ""
+            if let data = bodyText.data(using: .utf8),
+               let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+                onDockRequest?(obj)
                 sendResponse(fd, status: "200 OK", contentType: "application/json", body: Data("{\"ok\":true}".utf8), headOnly: false)
             } else {
                 sendResponse(fd, status: "400 Bad Request", contentType: "text/plain; charset=utf-8", body: Data("Bad payload".utf8), headOnly: false)
@@ -677,9 +745,12 @@ private final class SnapshotController: NSObject, NSApplicationDelegate, WKNavig
     }
 }
 
-// MARK: - Live Interactive WKWebView Window with Toolbar
+// MARK: - Live Interactive WKWebView Window (Docked Right-Sidebar + Floating Window)
 
 private final class PreviewWindow: NSWindow {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
+
     override func keyDown(with event: NSEvent) {
         // Swallow unhandled keys that bubble out of WKWebView so AppKit does not NSBeep().
     }
@@ -693,32 +764,88 @@ private final class PreviewWindow: NSWindow {
     }
 }
 
+private struct HerdrWindowInfo {
+    let number: Int
+    let bounds: CGRect
+    let pid: pid_t
+}
+
+private func findHerdrWindow() -> HerdrWindowInfo? {
+    let myPid = getpid()
+    guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+        return nil
+    }
+    var best: HerdrWindowInfo? = nil
+    var bestArea: CGFloat = 0
+    for w in list {
+        let layer = (w[kCGWindowLayer as String] as? NSNumber)?.intValue ?? -1
+        if layer != 0 { continue }
+        let pid = pid_t((w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value ?? -1)
+        if pid == myPid { continue }
+        let owner = (w[kCGWindowOwnerName as String] as? String ?? "").lowercased()
+        guard owner == "herdr" || owner == "herdr-app" || owner == "herdr desktop" else { continue }
+        guard let bDict = w[kCGWindowBounds as String] as? [String: Any],
+              let rect = CGRect(dictionaryRepresentation: bDict as CFDictionary),
+              rect.width >= 300, rect.height >= 200 else { continue }
+        let area = rect.width * rect.height
+        if area > bestArea {
+            bestArea = area
+            let num = (w[kCGWindowNumber as String] as? NSNumber)?.intValue ?? 0
+            best = HerdrWindowInfo(number: num, bounds: rect, pid: pid)
+        }
+    }
+    return best
+}
+
 private final class InteractiveController: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate {
     let server: LocalHTTPServer
     var customTitle: String?
     let readyFile: String?
     let pidFile: String?
     let controlFile: String?
-    var window: NSWindow?
+    var dockStateFile: String?
+    var dockSpec: DockSpec?
+    var isDocked: Bool
+    var floatingWindow: PreviewWindow?
+    var floatingRoot: NSView?
+    var dockWindow: PreviewWindow?
+    var dockRoot: NSView?
     var webView: WKWebView?
     var titleLabel: NSTextField?
     var zoomLabel: NSTextField?
     var sourceBtn: NSButton?
     var pinBtn: NSButton?
+    var dockBtn: NSButton?
     var alwaysOnTop = true
     var showingSource = false
     var signaledReady = false
     var isHiddenIdle = false
     var idleTimer: DispatchWorkItem?
+    var dockTrackTimer: Timer?
+    var lastDockFrame: NSRect = .zero
+    var lastHerdrWinNum: Int = 0
     var activityToken: NSObjectProtocol?
+    private let toolbarHeight: CGFloat = 38
 
-    init(common: CommonOpts, title: String?, readyFile: String?, pidFile: String?, controlFile: String?) {
+    var window: NSWindow? { isDocked ? dockWindow : floatingWindow }
+
+    init(common: CommonOpts, title: String?, readyFile: String?, pidFile: String?, controlFile: String?, dock: DockSpec?, dockStateFile: String?) {
         self.server = LocalHTTPServer(common: common)
         self.customTitle = title
         self.readyFile = readyFile
         self.pidFile = pidFile
         self.controlFile = controlFile
+        self.dockSpec = dock
+        self.isDocked = (dock != nil)
+        self.dockStateFile = dockStateFile
         super.init()
+    }
+
+    private func writeDockState(_ state: String) {
+        guard let f = dockStateFile, !f.isEmpty else { return }
+        let dir = URL(fileURLWithPath: f).deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try? "\(state)\n".write(toFile: f, atomically: true, encoding: .utf8)
     }
 
     private func writeControlInfo() {
@@ -742,6 +869,7 @@ private final class InteractiveController: NSObject, NSApplicationDelegate, NSWi
     private func scheduleIdleExit() {
         cancelIdleExit()
         let work = DispatchWorkItem { [weak self] in
+            self?.stopDockTracking()
             self?.removeControlInfo()
             self?.server.stop()
             NSApp.terminate(nil)
@@ -771,6 +899,176 @@ private final class InteractiveController: NSObject, NSApplicationDelegate, NSWi
         }
     }
 
+    private func startDockTracking() {
+        if dockTrackTimer != nil { return }
+        dockTrackTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
+            self?.syncDockPosition(reorder: false)
+        }
+    }
+
+    private func stopDockTracking() {
+        dockTrackTimer?.invalidate()
+        dockTrackTimer = nil
+    }
+
+    private func computeDockFrame(herdrBounds: CGRect, spec: DockSpec) -> NSRect {
+        let primaryH = NSScreen.screens.first(where: { $0.frame.origin == .zero })?.frame.height
+            ?? NSScreen.screens.first?.frame.height ?? 1080
+        let cgX = herdrBounds.origin.x + herdrBounds.size.width - spec.rightInset - spec.width
+        let cgY = herdrBounds.origin.y + herdrBounds.size.height - spec.bottomInset - spec.height
+        return NSRect(x: cgX, y: primaryH - cgY - spec.height, width: spec.width, height: spec.height)
+    }
+
+    private func syncDockPosition(reorder: Bool) {
+        guard isDocked, !isHiddenIdle, let dw = dockWindow, let spec = dockSpec else { return }
+        if !spec.visible {
+            if dw.isVisible { dw.orderOut(nil) }
+            return
+        }
+        guard let herdr = findHerdrWindow() else {
+            if dw.isVisible { dw.orderOut(nil) }
+            return
+        }
+        let target = computeDockFrame(herdrBounds: herdr.bounds, spec: spec)
+        let frameChanged = abs(target.origin.x - lastDockFrame.origin.x) > 0.5
+            || abs(target.origin.y - lastDockFrame.origin.y) > 0.5
+            || abs(target.size.width - lastDockFrame.size.width) > 0.5
+            || abs(target.size.height - lastDockFrame.size.height) > 0.5
+        if frameChanged {
+            lastDockFrame = target
+            dw.setFrame(target, display: true)
+            if let root = dockRoot {
+                root.frame = NSRect(origin: .zero, size: target.size)
+                webView?.frame = root.bounds
+            }
+        }
+        if let layer = dockRoot?.layer {
+            layer.cornerRadius = spec.cornerRadius
+            layer.maskedCorners = [.layerMaxXMinYCorner]
+            layer.masksToBounds = true
+        }
+        let needsOrder = reorder || !dw.isVisible || herdr.number != lastHerdrWinNum
+        if needsOrder {
+            lastHerdrWinNum = herdr.number
+            dw.level = .normal
+            if herdr.number > 0 {
+                dw.order(.above, relativeTo: herdr.number)
+            } else {
+                dw.orderFront(nil)
+            }
+        }
+    }
+
+    private func attachWebView(docked: Bool) {
+        isDocked = docked
+        guard let wv = webView else { return }
+        if docked {
+            floatingWindow?.orderOut(nil)
+            if let root = dockRoot {
+                if wv.superview !== root {
+                    wv.removeFromSuperview()
+                    wv.frame = root.bounds
+                    wv.autoresizingMask = [.width, .height]
+                    root.addSubview(wv)
+                }
+            }
+            NSApp.setActivationPolicy(.accessory)
+            startDockTracking()
+            lastDockFrame = .zero
+            syncDockPosition(reorder: true)
+            writeDockState("docked")
+        } else {
+            stopDockTracking()
+            dockWindow?.orderOut(nil)
+            if let root = floatingRoot {
+                if wv.superview !== root {
+                    wv.removeFromSuperview()
+                    let b = root.bounds
+                    wv.frame = NSRect(x: 0, y: 0, width: b.width, height: max(100, b.height - toolbarHeight))
+                    wv.autoresizingMask = [.width, .height]
+                    root.addSubview(wv)
+                }
+            }
+            dockBtn?.isHidden = (dockSpec == nil)
+            NSApp.setActivationPolicy(.regular)
+            writeDockState("floating")
+        }
+    }
+
+    private func handleDockRequest(_ obj: [String: Any]) {
+        if let sf = obj["dockStateFile"] as? String, !sf.isEmpty {
+            dockStateFile = sf
+        }
+        if let action = obj["action"] as? String {
+            switch action {
+            case "hide":
+                hideForReuse(reportClosed: false)
+                return
+            case "close":
+                hideForReuse(reportClosed: true)
+                return
+            case "reload":
+                reloadPage()
+                return
+            case "back":
+                goBack()
+                return
+            case "forward":
+                goForward()
+                return
+            case "source":
+                if !showingSource { toggleSource() }
+                return
+            case "preview":
+                if showingSource { toggleSource() }
+                return
+            case "toggleSource":
+                toggleSource()
+                return
+            case "folder":
+                revealInFolder()
+                return
+            case "browser":
+                openInBrowser()
+                return
+            case "float":
+                if !isHiddenIdle {
+                    attachWebView(docked: false)
+                    presentWindow(forceFocus: true)
+                }
+                return
+            case "dock":
+                if !isHiddenIdle, dockSpec != nil {
+                    dockSpec?.visible = true
+                    attachWebView(docked: true)
+                    syncDockPosition(reorder: true)
+                }
+                return
+            default:
+                break
+            }
+        }
+        // Live geometry / visibility update from Herdr right sidebar
+        var spec = dockSpec ?? DockSpec(width: 500, height: 700, rightInset: 8, bottomInset: 8, visible: true, cornerRadius: 11)
+        if let w = (obj["width"] as? NSNumber)?.doubleValue, w >= 120 { spec.width = CGFloat(w) }
+        if let h = (obj["height"] as? NSNumber)?.doubleValue, h >= 120 { spec.height = CGFloat(h) }
+        if let r = (obj["rightInset"] as? NSNumber)?.doubleValue, r >= 0 { spec.rightInset = CGFloat(r) }
+        if let b = (obj["bottomInset"] as? NSNumber)?.doubleValue, b >= 0 { spec.bottomInset = CGFloat(b) }
+        if let cr = (obj["cornerRadius"] as? NSNumber)?.doubleValue, cr >= 0 { spec.cornerRadius = CGFloat(cr) }
+        if let v = obj["visible"] as? Bool { spec.visible = v }
+        dockSpec = spec
+        dockBtn?.isHidden = false
+        if isDocked && !isHiddenIdle {
+            if spec.visible {
+                startDockTracking()
+                syncDockPosition(reorder: true)
+            } else {
+                stopDockTracking()
+                dockWindow?.orderOut(nil)
+            }
+        }
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         guard FileManager.default.isReadableFile(atPath: server.htmlUrl.path) else {
             fail("HTML file is not readable: \(server.htmlUrl.path)")
@@ -785,16 +1083,34 @@ private final class InteractiveController: NSObject, NSApplicationDelegate, NSWi
         )
         replacePreviousWindowIfNeeded()
         writeControlInfo()
-        server.onOpenRequest = { [weak self] common, title in
+        server.onOpenRequest = { [weak self] common, title, dock, sf in
             DispatchQueue.main.async {
-                self?.openNewDocument(common: common, title: title)
+                self?.openNewDocument(common: common, title: title, dock: dock, dockStateFile: sf)
+            }
+        }
+        server.onDockRequest = { [weak self] obj in
+            DispatchQueue.main.async {
+                self?.handleDockRequest(obj)
+            }
+        }
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let self = self, self.isDocked, !self.isHiddenIdle else { return }
+            if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication {
+                let name = (app.localizedName ?? "").lowercased()
+                if name.contains("herdr") {
+                    self.syncDockPosition(reorder: true)
+                }
             }
         }
         setupMenu()
 
         let winW: CGFloat = 1120
         let winH: CGFloat = 760
-        let barH: CGFloat = 38
+        let barH: CGFloat = toolbarHeight
         let win = PreviewWindow(
             contentRect: NSRect(x: 0, y: 0, width: winW, height: winH),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
@@ -813,7 +1129,7 @@ private final class InteractiveController: NSObject, NSApplicationDelegate, NSWi
         let root = NSView(frame: NSRect(x: 0, y: 0, width: winW, height: winH))
         root.autoresizingMask = [.width, .height]
 
-        // Top toolbar
+        // Top toolbar (for floating mode)
         let toolbar = NSVisualEffectView(frame: NSRect(x: 0, y: winH - barH, width: winW, height: barH))
         toolbar.material = .titlebar
         toolbar.blendingMode = .withinWindow
@@ -851,6 +1167,9 @@ private final class InteractiveController: NSObject, NSApplicationDelegate, NSWi
         self.zoomLabel = zoomText
         let zoomInBtn = makeButton("+", tip: "Zoom in (⌘+)", action: #selector(zoomIn))
 
+        let dockBtn = makeButton("Dock ⇤", tip: "Dock back into Herdr right sidebar", action: #selector(snapToDock))
+        dockBtn.isHidden = (dockSpec == nil)
+        self.dockBtn = dockBtn
         let pinBtn = makeButton("Pin", tip: "Keep window on top (pinned)", action: #selector(toggleAlwaysOnTop))
         pinBtn.setButtonType(.pushOnPushOff)
         pinBtn.state = alwaysOnTop ? .on : .off
@@ -860,13 +1179,38 @@ private final class InteractiveController: NSObject, NSApplicationDelegate, NSWi
         let folderBtn = makeButton("Folder", tip: "Open containing folder in Finder (⇧⌘R)", action: #selector(revealInFolder))
         let browserBtn = makeButton("Browser ↗", tip: "Open live page in system browser", action: #selector(openInBrowser))
 
-        for v in [backBtn, fwdBtn, reloadBtn, label, zoomOutBtn, zoomText, zoomInBtn, pinBtn, srcBtn, folderBtn, browserBtn] {
+        for v in [backBtn, fwdBtn, reloadBtn, label, zoomOutBtn, zoomText, zoomInBtn, dockBtn, pinBtn, srcBtn, folderBtn, browserBtn] {
             stack.addArrangedSubview(v)
         }
         toolbar.addSubview(stack)
         root.addSubview(toolbar)
+        win.contentView = root
+        self.floatingWindow = win
+        self.floatingRoot = root
 
-        // WebView
+        // Borderless docked right-sidebar window (sits flush inside Herdr's right panel)
+        let dWin = PreviewWindow(
+            contentRect: NSRect(x: 0, y: 0, width: dockSpec?.width ?? 520, height: dockSpec?.height ?? 720),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        dWin.delegate = self
+        dWin.isReleasedWhenClosed = false
+        dWin.hasShadow = false
+        dWin.isOpaque = false
+        dWin.backgroundColor = .clear
+        dWin.level = .normal
+        dWin.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+
+        let dRoot = NSView(frame: NSRect(x: 0, y: 0, width: dockSpec?.width ?? 520, height: dockSpec?.height ?? 720))
+        dRoot.autoresizingMask = [.width, .height]
+        dRoot.wantsLayer = true
+        dWin.contentView = dRoot
+        self.dockWindow = dWin
+        self.dockRoot = dRoot
+
+        // Shared WebView (re-parented cleanly between Docked & Floating with zero reload!)
         let config = WKWebViewConfiguration()
         config.defaultWebpagePreferences.allowsContentJavaScript = true
         config.preferences.setValue(true, forKey: "developerExtrasEnabled")
@@ -877,11 +1221,9 @@ private final class InteractiveController: NSObject, NSApplicationDelegate, NSWi
         wv.allowsBackForwardNavigationGestures = true
         wv.navigationDelegate = self
         wv.uiDelegate = self
-        root.addSubview(wv)
-
-        win.contentView = root
-        self.window = win
         self.webView = wv
+
+        attachWebView(docked: isDocked)
 
         NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             if event.keyCode == 53 { // Escape
@@ -923,27 +1265,41 @@ private final class InteractiveController: NSObject, NSApplicationDelegate, NSWi
         }
     }
 
-    private func openNewDocument(common: CommonOpts, title: String?) {
+    private func openNewDocument(common: CommonOpts, title: String?, dock: DockSpec?, dockStateFile sf: String?) {
         cancelIdleExit()
         isHiddenIdle = false
-        NSApp.setActivationPolicy(.regular)
+        if let sf = sf, !sf.isEmpty { self.dockStateFile = sf }
+        if let d = dock {
+            self.dockSpec = d
+            self.isDocked = true
+        } else {
+            self.isDocked = false
+        }
         server.reconfigure(common: common)
         customTitle = title
         showingSource = false
         sourceBtn?.title = "Source"
         let displayTitle = title ?? server.htmlUrl.lastPathComponent
-        window?.title = displayTitle
-        window?.level = alwaysOnTop ? .floating : .normal
+        floatingWindow?.title = displayTitle
+        floatingWindow?.level = alwaysOnTop ? .floating : .normal
         titleLabel?.stringValue = displayTitle
         webView?.pageZoom = 1.0
         zoomLabel?.stringValue = "100%"
+        attachWebView(docked: isDocked)
         webView?.load(URLRequest(url: server.entryURL))
-        presentWindow(forceFocus: true)
+        presentWindow(forceFocus: !isDocked)
+    }
+
+    @objc private func snapToDock() {
+        guard dockSpec != nil else { return }
+        dockSpec?.visible = true
+        attachWebView(docked: true)
+        syncDockPosition(reorder: true)
     }
 
     @objc private func closeOrHide() {
         if controlFile != nil {
-            hideForReuse()
+            hideForReuse(reportClosed: true)
         } else {
             window?.close()
         }
@@ -951,17 +1307,20 @@ private final class InteractiveController: NSObject, NSApplicationDelegate, NSWi
 
     @objc private func toggleAlwaysOnTop() {
         alwaysOnTop.toggle()
-        window?.level = alwaysOnTop ? .floating : .normal
+        floatingWindow?.level = alwaysOnTop ? .floating : .normal
         pinBtn?.state = alwaysOnTop ? .on : .off
         pinBtn?.toolTip = alwaysOnTop ? "Keep window on top (pinned)" : "Float window on top"
     }
 
-    private func hideForReuse() {
+    private func hideForReuse(reportClosed: Bool = false) {
         isHiddenIdle = true
-        window?.orderOut(nil)
+        stopDockTracking()
+        floatingWindow?.orderOut(nil)
+        dockWindow?.orderOut(nil)
         webView?.stopLoading()
         webView?.loadHTMLString("", baseURL: nil)
         NSApp.setActivationPolicy(.accessory)
+        if reportClosed { writeDockState("closed") }
         scheduleIdleExit()
     }
 
@@ -986,15 +1345,29 @@ private final class InteractiveController: NSObject, NSApplicationDelegate, NSWi
 
     private func focusWebView() {
         guard !isHiddenIdle, let win = window, let wv = webView else { return }
-        win.level = alwaysOnTop ? .floating : .normal
-        win.orderFrontRegardless()
+        if isDocked {
+            syncDockPosition(reorder: true)
+        } else {
+            win.level = alwaysOnTop ? .floating : .normal
+            win.orderFrontRegardless()
+        }
         win.makeKeyAndOrderFront(nil)
         win.makeFirstResponder(wv)
         wv.evaluateJavaScript("window.focus();", completionHandler: nil)
     }
 
     private func presentWindow(forceFocus: Bool = false) {
-        guard !isHiddenIdle, let win = window else { return }
+        guard !isHiddenIdle else { return }
+        if isDocked {
+            syncDockPosition(reorder: true)
+            if forceFocus {
+                activateApp()
+                focusWebView()
+            }
+            signalReadyIfNeeded()
+            return
+        }
+        guard let win = floatingWindow else { return }
         let wasHidden = !win.isVisible
         if wasHidden || forceFocus {
             if NSApp.activationPolicy() != .regular {
@@ -1002,9 +1375,8 @@ private final class InteractiveController: NSObject, NSApplicationDelegate, NSWi
             }
             activateApp()
             focusWebView()
-            // Re-assert keyboard focus after macOS finishes transitioning activation policy.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self] in
-                guard let self = self, !self.isHiddenIdle else { return }
+                guard let self = self, !self.isHiddenIdle, !self.isDocked else { return }
                 self.activateApp()
                 self.focusWebView()
             }
@@ -1014,7 +1386,7 @@ private final class InteractiveController: NSObject, NSApplicationDelegate, NSWi
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if !isHiddenIdle {
-            presentWindow(forceFocus: true)
+            presentWindow(forceFocus: !isDocked)
         }
         return true
     }
@@ -1031,10 +1403,10 @@ private final class InteractiveController: NSObject, NSApplicationDelegate, NSWi
         if !showingSource, let pageTitle = webView.title, !pageTitle.isEmpty {
             let suffix = customTitle ?? server.htmlUrl.lastPathComponent
             let full = pageTitle == suffix ? pageTitle : "\(pageTitle) — \(suffix)"
-            window?.title = full
+            floatingWindow?.title = full
             titleLabel?.stringValue = full
         }
-        presentWindow(forceFocus: true)
+        presentWindow(forceFocus: !isDocked)
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
@@ -1162,9 +1534,9 @@ case let .snapshot(common, outPng, width, maxHeight):
     activeDelegate = delegate
     app.delegate = delegate
     app.run()
-case let .window(common, title, readyFile, pidFile, controlFile):
-    app.setActivationPolicy(.regular)
-    let delegate = InteractiveController(common: common, title: title, readyFile: readyFile, pidFile: pidFile, controlFile: controlFile)
+case let .window(common, title, readyFile, pidFile, controlFile, dock, dockStateFile):
+    app.setActivationPolicy(dock != nil ? .accessory : .regular)
+    let delegate = InteractiveController(common: common, title: title, readyFile: readyFile, pidFile: pidFile, controlFile: controlFile, dock: dock, dockStateFile: dockStateFile)
     activeDelegate = delegate
     app.delegate = delegate
     app.run()

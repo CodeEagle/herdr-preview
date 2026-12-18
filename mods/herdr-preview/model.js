@@ -24,6 +24,7 @@ export const LOADING_KEY = "herdr-preview.loading";
 export const WAKE_KEY = "herdr-preview.wake";
 export const CANCELLED_KEY = "herdr-preview.cancelled";
 export const OPEN_CODE_KEY = "herdr-preview.open-code";
+export const OPEN_WEB_KEY = "herdr-preview.open-web";
 export const REQUEST_TTL = 15_000;
 export const LOAD_TTL_MS = 45_000;
 

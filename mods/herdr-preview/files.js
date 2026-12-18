@@ -13,6 +13,8 @@ import {
   watchFolder,
   theme,
   settings,
+  layout,
+  run,
   window as appWindow,
   checking,
   shared,
@@ -177,6 +179,32 @@ async function directory(path, on) {
 
 const icon = (name) => `mods/herdr-preview/${name}.svg`;
 
+function findLayoutNode(node, id) {
+  if (!node || typeof node !== "object") return null;
+  if (node.id === id) return node;
+  for (const child of node.children ?? []) {
+    const found = findLayoutNode(child, id);
+    if (found) return found;
+  }
+  return null;
+}
+
+function panelDockMetrics() {
+  const root = layout();
+  const panel = findLayoutNode(root, "panel");
+  const body = findLayoutNode(root, "panel-body");
+  const visible = Boolean(panel && !panel.hidden && body?.active === "files" && appWindow()?.visible !== false);
+  const zoom = Number(settings()?.zoom) || 1;
+  const rightMargin = findLayoutNode(root, "sheet-right-margin");
+  const bottomMargin = findLayoutNode(root, "work-bottom");
+  const panelPadBottom = Array.isArray(panel?.padding) ? Number(panel.padding[0]) || 0 : Number(panel?.padding) || 0;
+  const rightInset = (rightMargin && !rightMargin.hidden ? Number(rightMargin.size?.px) || 0 : 0) * zoom;
+  const bottomInset = ((bottomMargin && !bottomMargin.hidden ? Number(bottomMargin.size?.px) || 0 : 0) + panelPadBottom) * zoom;
+  const sheet = findLayoutNode(root, "sheet");
+  const cornerRadius = Array.isArray(sheet?.corners?.radii) ? Number(sheet.corners.radii[2]) || 11 : 11;
+  return { visible, rightInset, bottomInset, cornerRadius: cornerRadius * zoom };
+}
+
 export class FilesController {
   init(cx) {
     this.saved = new Map();
@@ -191,15 +219,29 @@ export class FilesController {
     this.fileTarget = null;
     this.lastRequest = null;
     this.pendingReqTask = null;
+    this.web = null;
+    this.webSlot = null;
+    this.webLaunchedId = null;
+    this.webLaunching = false;
+    this.lastDockPayloadKey = null;
+    this.lastWebRequest = null;
+    this.pendingWebTask = null;
+    this.lastFloatedWeb = null;
 
     if (checking()) return;
     this.refresh(cx);
     this.consumeRequestedFile();
+    this.consumeRequestedWeb(cx);
     cx.timer.every(500, (cx) => this.refreshIfDue(cx));
+    cx.timer.every(120, (cx) => {
+      if (this.web) this.syncDockedWeb(cx);
+    });
     cx.spawn(async (cx) => {
       for (;;) {
         await host.waitCodeSignal();
-        if (this.consumeRequestedFile(cx)) cx.notify();
+        const c1 = this.consumeRequestedFile(cx);
+        const c2 = this.consumeRequestedWeb(cx);
+        if (c1 || c2) cx.notify();
       }
     });
   }
@@ -208,9 +250,44 @@ export class FilesController {
     this.context?.watch?.pending?.cancel();
     this.code?.release();
     this.code = null;
+    if (this.web) {
+      this.web = null;
+      host.sendHtmlDock({ action: "hide" }).catch(() => {});
+    }
   }
 
   refreshIfDue(cx) {
+    if (this.web) {
+      this.syncDockedWeb(cx);
+      if (this.webLaunchedId === this.web.id) {
+        const expectedId = this.web.id;
+        cx.spawn(async (cx) => {
+          const st = await host.readHtmlDockState();
+          if (this.web?.id === expectedId && (st === "closed" || st === "floating")) {
+            if (st === "floating") this.lastFloatedWeb = this.web;
+            this.web = null;
+            this.webLaunchedId = null;
+            this.lastDockPayloadKey = null;
+            cx.notify();
+          }
+        });
+      }
+    } else if (this.lastFloatedWeb) {
+      const candidate = this.lastFloatedWeb;
+      cx.spawn(async (cx) => {
+        const st = await host.readHtmlDockState();
+        if (!this.web && this.lastFloatedWeb === candidate && st === "docked") {
+          this.lastFloatedWeb = null;
+          this.clearFile();
+          this.web = candidate;
+          this.webLaunchedId = candidate.id;
+          this.lastDockPayloadKey = null;
+          run("layout.select", { stack: "panel-body", child: "files" });
+          run("layout.show", { id: "panel" });
+          cx.notify();
+        }
+      });
+    }
     const active = appWindow()?.active !== false;
     const context = this.context;
     const refocused = active && this.windowActive === false;
@@ -403,12 +480,121 @@ export class FilesController {
   }
 
   applyLoadedCode(displayPath, text, target = null) {
+    if (this.web) this.closeWeb();
     this.code?.release();
     this.file = displayPath;
     this.rawText = text;
     this.fileError = null;
     this.fileTarget = target;
     this.code = createEditorState(displayPath, text, target?.line, target?.column);
+  }
+
+  closeWeb(cx = null, { hidePanel = false } = {}) {
+    if (!this.web) return;
+    this.web = null;
+    this.webLaunchedId = null;
+    this.lastDockPayloadKey = null;
+    host.sendHtmlDock({ action: "hide" }).catch(() => {});
+    if (hidePanel) run("layout.hide", { id: "panel" });
+    cx?.notify();
+  }
+
+  floatWeb(cx) {
+    const w = this.web;
+    if (!w) return;
+    this.lastFloatedWeb = w;
+    this.web = null;
+    this.webLaunchedId = null;
+    this.lastDockPayloadKey = null;
+    cx?.notify();
+    cx.spawn(async () => {
+      const ok = await host.sendHtmlDock({ action: "float" });
+      if (!ok) {
+        await host.openHtmlInteractiveWindow(w.localHtml, w.title || w.name, w.baseDir, {
+          remoteMachine: w.remoteMachine ?? null,
+          remoteRoot: w.remoteRoot ?? null,
+        });
+      }
+    });
+  }
+
+  webAction(action, cx) {
+    if (!this.web) return;
+    if (action === "toggleSource") {
+      this.web = { ...this.web, source: !this.web.source };
+      cx?.notify();
+    }
+    host.sendHtmlDock({ action }).catch(() => {});
+  }
+
+  syncDockedWeb(cx, { open = false } = {}) {
+    const w = this.web;
+    if (!w) return;
+    const mtr = panelDockMetrics();
+    if (!mtr.visible) {
+      const key = "hidden";
+      if (this.lastDockPayloadKey !== key && this.webLaunchedId) {
+        this.lastDockPayloadKey = key;
+        host.sendHtmlDock({ visible: false }).catch(() => {});
+      }
+      return;
+    }
+    const slot = this.webSlot;
+    if (!slot || slot.width < 120 || slot.height < 120) return;
+
+    const dock = {
+      width: Math.round(slot.width),
+      height: Math.round(slot.height),
+      rightInset: Math.round(mtr.rightInset),
+      bottomInset: Math.round(mtr.bottomInset),
+      cornerRadius: Math.round(mtr.cornerRadius),
+      visible: true,
+    };
+    const key = `${w.id}:${dock.width}x${dock.height}:${dock.rightInset},${dock.bottomInset}:${dock.cornerRadius}`;
+
+    if (open || this.webLaunchedId !== w.id) {
+      if (this.webLaunching) return;
+      this.webLaunching = true;
+      const targetId = w.id;
+      this.lastDockPayloadKey = key;
+      cx.spawn(async (cx) => {
+        try {
+          const ok = await host.openHtmlInteractiveWindow(w.localHtml, w.title || w.name, w.baseDir, {
+            remoteMachine: w.remoteMachine ?? null,
+            remoteRoot: w.remoteRoot ?? null,
+            dock,
+            waitReady: true,
+            sleep: (ms) => cx.sleep(ms),
+          });
+          if (this.web?.id === targetId && ok) {
+            this.webLaunchedId = targetId;
+          }
+        } finally {
+          this.webLaunching = false;
+        }
+      });
+      return;
+    }
+
+    if (this.lastDockPayloadKey === key) return;
+    this.lastDockPayloadKey = key;
+    host.sendHtmlDock(dock).catch(() => {});
+  }
+
+  consumeRequestedWeb(cx = null) {
+    const request = shared(m.OPEN_WEB_KEY);
+    if (!request || typeof request !== "object") return false;
+    if (request.layout !== shared("layout") || request.id === this.lastWebRequest) return false;
+    this.lastWebRequest = request.id;
+    setShared(m.OPEN_WEB_KEY, null);
+    if (Date.now() - (request.time ?? 0) > m.REQUEST_TTL) return false;
+
+    this.clearFile();
+    this.web = { ...request, source: false };
+    this.webLaunchedId = null;
+    this.lastDockPayloadKey = null;
+    if (cx && this.webSlot) this.syncDockedWeb(cx, { open: true });
+    return true;
   }
 
   // Consumes a preloaded `herdr-preview.open-code` request synchronously in `init` or a host task (never in `render`).
@@ -643,11 +829,151 @@ export class FilesController {
           if (this.consumeRequestedFile(cx)) cx.notify();
         });
       }
+      const pendingWeb = shared(m.OPEN_WEB_KEY);
+      if (pendingWeb && pendingWeb.id !== this.lastWebRequest && this.pendingWebTask !== pendingWeb.id) {
+        this.pendingWebTask = pendingWeb.id;
+        cx.spawn(async (cx) => {
+          if (this.consumeRequestedWeb(cx)) cx.notify();
+        });
+      }
     }
 
     const t = theme();
     const font = this.code ? settings() : null;
     const bare = props()?.bare === true;
+
+    if (this.web) {
+      const w = this.web;
+      const hdrBtn = (id, ic, tip, onClick, active = false) =>
+        h_flex()
+          .id(id)
+          .size(22)
+          .rounded(5)
+          .items_center()
+          .justify_center()
+          .flex_none()
+          .cursor_pointer()
+          .when(active, (el) => el.bg(t.selected).text_color(t.foreground))
+          .when(!active, (el) => el.text_color(t.muted))
+          .hover((s) => s.bg(t.hover).text_color(t.foreground))
+          .tooltip(tip)
+          .accessibility_label(tip)
+          .on_click((_e, cx) => onClick(cx))
+          .child(svg(icon(ic)).size(13));
+
+      return v_flex()
+        .id("files")
+        .size_full()
+        .min_h(0)
+        .overflow_hidden()
+        .text_color(t.foreground)
+        .text_size(13)
+        .when(!bare, (el) => el.rounded(10).bg(t.background).border_1().border_color(t.border))
+        .child(
+          h_flex()
+            .h(bare ? 32 : 42)
+            .flex_none()
+            .px(8)
+            .gap(4)
+            .items_center()
+            .border_b(1)
+            .border_color(t.border)
+            .child(
+              div()
+                .id("web-back-files")
+                .w(22)
+                .h(22)
+                .rounded(5)
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .text_color(t.muted)
+                .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                .tooltip("Back to Files")
+                .on_click((_e, cx) => this.closeWeb(cx))
+                .child("←"),
+            )
+            .child(svg(icon("html")).size(13.5).flex_none().text_color(t.accent))
+            .child(
+              h_flex()
+                .flex_1()
+                .min_w(0)
+                .gap(5)
+                .items_baseline()
+                .child(div().flex_shrink_0().font_medium().text_size(12.5).whitespace_nowrap().child(w.name))
+                .when(Boolean(w.remoteMachine), (el) =>
+                  el.child(
+                    div()
+                      .min_w(0)
+                      .truncate()
+                      .text_size(11)
+                      .text_color(t.dim)
+                      .tooltip(w.path || w.name)
+                      .child(w.remoteMachine),
+                  ),
+                ),
+            )
+            .child(hdrBtn("web-reload", "refresh", "Reload page", (cx) => this.webAction("reload", cx)))
+            .child(
+              hdrBtn(
+                "web-source",
+                w.source ? "eye" : "code",
+                w.source ? "Show rendered preview" : "View HTML source",
+                (cx) => this.webAction("toggleSource", cx),
+                w.source,
+              ),
+            )
+            .child(
+              hdrBtn(
+                "web-folder",
+                "folder",
+                w.remoteMachine ? "Open cached folder in Finder" : "Open containing folder in Finder",
+                (cx) => this.webAction("folder", cx),
+              ),
+            )
+            .child(hdrBtn("web-float", "window", "Pop out to floating window", (cx) => this.floatWeb(cx)))
+            .child(hdrBtn("web-browser", "external", "Open in system browser", (cx) => this.webAction("browser", cx)))
+            .child(hdrBtn("web-close", "x", "Close web preview", (cx) => this.closeWeb(cx, { hidePanel: true }))),
+        )
+        .child(
+          v_flex()
+            .id("hp-web-slot")
+            .flex_1()
+            .min_h(0)
+            .w_full()
+            .bg(t.background)
+            .items_center()
+            .justify_center()
+            .gap(8)
+            .on_size_change((size, cx) => {
+              if (!this.webSlot || Math.abs(this.webSlot.width - size.width) > 0.5 || Math.abs(this.webSlot.height - size.height) > 0.5) {
+                this.webSlot = size;
+              }
+              this.syncDockedWeb(cx, { open: this.webLaunchedId !== this.web?.id });
+            })
+            .child(div().text_size(12).text_color(t.dim).child(`Live WebView · ${w.name}`))
+            .child(
+              h_flex()
+                .id("hp-web-float-fallback")
+                .px(10)
+                .h(26)
+                .gap(5)
+                .rounded(6)
+                .bg(t.surface)
+                .border_1()
+                .border_color(t.border)
+                .items_center()
+                .cursor_pointer()
+                .text_size(11.5)
+                .text_color(t.muted)
+                .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                .on_click((_e, cx) => this.floatWeb(cx))
+                .child(svg(icon("window")).size(12.5))
+                .child(div().child("Pop out window")),
+            ),
+        );
+    }
 
     return v_flex()
       .id("files")
