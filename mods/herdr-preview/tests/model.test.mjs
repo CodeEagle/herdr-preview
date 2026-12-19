@@ -23,9 +23,14 @@ test("protocol keys retain remote-open.* prefixes for remote herdr-open compatib
   assert.equal(m.ackOf(labels, "deadbeef"), "mac-2");
 });
 
-test("fileCategory routes Image, Markdown, HTML, Document, Download, and Code", () => {
+test("fileCategory routes Image, Video, Markdown, HTML, Document, Download, and Code", () => {
   assert.equal(m.fileCategory("/tmp/shot.PNG"), "image");
   assert.equal(m.fileCategory("/tmp/diagram.svg"), "image");
+  assert.equal(m.fileCategory("/tmp/demo.mp4"), "video");
+  assert.equal(m.fileCategory("/tmp/recording.MOV"), "video");
+  assert.equal(m.fileCategory("/tmp/clip.webm"), "video");
+  assert.equal(m.fileCategory("/tmp/movie.m4v"), "video");
+  assert.equal(m.fileCategory("/tmp/movie.mkv"), "video");
   assert.equal(m.fileCategory("/tmp/README.md"), "markdown");
   assert.equal(m.fileCategory("/tmp/guide.markdown"), "markdown");
   assert.equal(m.fileCategory("/tmp/index.html"), "html");
@@ -37,6 +42,10 @@ test("fileCategory routes Image, Markdown, HTML, Document, Download, and Code", 
   assert.equal(m.fileCategory("/srv/.codex-artifacts/bundle.zip"), "download");
   assert.equal(m.fileCategory("/srv/.codex-artifacts/run.command"), "code");
   assert.equal(m.fileCategory("/srv/dist/app.dmg", { codex: true }), "download");
+  assert.equal(m.isViewable("/tmp/demo.mp4"), true);
+  assert.equal(m.opensHere("/tmp/demo.mp4"), true);
+  assert.equal(m.INLINE_MAX, 256 * 1024);
+  assert.equal(m.VIDEO_MAX, 250 * 1024 * 1024);
 });
 
 test("linkClick handles BOTH local (machine===null) and remote (machine!==null) Cmd+Clicks", () => {
@@ -163,8 +172,26 @@ test("parseClicks preserves local (machine: null) and remote queued clicks, and 
   assert.equal(parsed[0].machine, null);
   assert.equal(parsed[0].loadId, "l1");
 
-  const termOut = "Generated /tmp/report.html, docs/guide.md, and assets/chart.png";
-  assert.deepEqual(m.filePaths(termOut, 10), ["assets/chart.png", "docs/guide.md", "/tmp/report.html"]);
+  const termOut = "Generated /tmp/report.html, docs/guide.md, clips/demo.mp4, and assets/chart.png";
+  assert.deepEqual(m.filePaths(termOut, 10), ["assets/chart.png", "clips/demo.mp4", "docs/guide.md", "/tmp/report.html"]);
+  assert.equal(
+    m.galleryCount([
+      { kind: "image" },
+      { kind: "video" },
+      { kind: "video" },
+      { kind: "markdown" },
+      { kind: "html" },
+    ]),
+    "1 image, 2 videos, 1 markdown file, 1 HTML file",
+  );
+  const remoteVid = m.linkClick({
+    link: { kind: "file", raw: "out/render.mp4", path: null },
+    source: { terminal: "gpu/t1", machine: "gpu", cwd: "/srv/vid", tab: "tb-9" },
+  });
+  assert.equal(remoteVid?.category, "video");
+  assert.equal(remoteVid?.machine, "gpu");
+  assert.equal(remoteVid?.path, "/srv/vid/out/render.mp4");
+  assert.equal(remoteVid?.tab, "tb-9");
 });
 
 test("content-hash cache naming and probe parsers handle SHA-256 and batch outputs", () => {

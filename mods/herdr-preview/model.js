@@ -28,8 +28,9 @@ export const OPEN_WEB_KEY = "herdr-preview.open-web";
 export const REQUEST_TTL = 15_000;
 export const LOAD_TTL_MS = 45_000;
 
-export const INLINE_MAX = 5 * 1024 * 1024;
+export const INLINE_MAX = 256 * 1024;
 export const MAX_FILE = 100 * 1024 * 1024;
+export const VIDEO_MAX = 250 * 1024 * 1024;
 export const CODE_MAX = 2 * 1024 * 1024;
 
 export const AUTH_SECONDS = 600;
@@ -54,6 +55,10 @@ const HTML_RE = new RegExp(`\\.(${HTML_EXTS.join("|")})$`, "i");
 export const isHtml = (path) => HTML_RE.test(path ?? "");
 export const HTML_MAX = 4 * 1024 * 1024;
 
+export const VIDEO_EXTS = ["mp4", "webm", "mov", "m4v", "ogv", "mkv"];
+const VIDEO_RE = new RegExp(`\\.(${VIDEO_EXTS.join("|")})$`, "i");
+export const isVideo = (path) => VIDEO_RE.test(path ?? "");
+
 // Binary/rich documents opened via macOS default app (/usr/bin/open) after remote caching.
 export const EXTERNAL_DOC_EXTS = ["pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "pages", "numbers", "key", "epub", "rtf"];
 const EXTERNAL_DOC_RE = new RegExp(`\\.(${EXTERNAL_DOC_EXTS.join("|")})$`, "i");
@@ -64,8 +69,8 @@ export const DOC_EXTS = ["pdf", "txt", "csv", "json", "log"];
 const DOC_RE = new RegExp(`\\.(${DOC_EXTS.join("|")})$`, "i");
 export const isDocument = (path) => DOC_RE.test(path ?? "");
 
-// Files with rich floating previews in Herdr (also discovered for right-click menu & gallery).
-export const isViewable = (path) => isImage(path) || isMarkdown(path) || isHtml(path);
+// Files with rich previews in Herdr (also discovered for right-click menu & gallery).
+export const isViewable = (path) => isImage(path) || isMarkdown(path) || isHtml(path) || isVideo(path);
 
 // Allowed targets for remote `herdr-open` label requests (no executables or scripts).
 export const opensHere = (path) => isViewable(path) || isDocument(path);
@@ -81,13 +86,14 @@ export function artifactAction(path) {
 export const codexAction = (path) => (/\.(zip|dmg)$/i.test(path ?? "") ? "download" : artifactAction(path));
 
 // Unified preview category for Cmd+Click, Files sidebar, Right-click menu, Gallery, and Codex links:
-// "image" | "markdown" | "html" | "document" | "download" | "code"
+// "image" | "video" | "markdown" | "html" | "document" | "download" | "code"
 export function fileCategory(path, { codex = false } = {}) {
   const action = codex ? codexAction(path) : artifactAction(path);
   if (action === "download") return "download";
   if (action === "source") return "code";
   if (action === "preview") return "html";
   if (isImage(path)) return "image";
+  if (isVideo(path)) return "video";
   if (isMarkdown(path)) return "markdown";
   if (isHtml(path)) return "html";
   if (isExternalDoc(path)) return "document";
@@ -770,9 +776,9 @@ export function decodeUtf8(bytes) {
 }
 
 // ---------------------------------------------------------------------------
-// Viewable paths (images, Markdown, HTML) printed in terminal text, for right-click menu & gallery
+// Viewable paths (images, videos, Markdown, HTML) printed in terminal text, for right-click menu & gallery
 
-const EXT = [...IMAGE_EXTS, ...MARKDOWN_EXTS, ...HTML_EXTS].join("|");
+const EXT = [...IMAGE_EXTS, ...VIDEO_EXTS, ...MARKDOWN_EXTS, ...HTML_EXTS].join("|");
 const QUOTED = new RegExp(`(["'\`])((?:file://)?[^"'\`\\n]*?\\.(?:${EXT}))\\1`, "gi");
 const PATH_TOKEN = /(?:file:\/\/)?(?:\([\p{L}\p{M}\p{N} _-]{1,64}\)(?=[./_-])|\[[\p{L}\p{M}\p{N} _-]{1,64}\](?=[./_-])|[\p{L}\p{M}\p{N}\p{So}._@%+~/-]|\\[ ()[\]])+/giu;
 const FILE_END = new RegExp(`\\.(?:${EXT})(?=\\.*$)`, "i");
@@ -1083,10 +1089,12 @@ export async function each(list, lanes, fn) {
 
 export function galleryCount(tiles) {
   const images = tiles.filter((t) => t.kind === "image").length;
+  const videos = tiles.filter((t) => t.kind === "video").length;
   const notes = tiles.filter((t) => t.kind === "markdown").length;
   const pages = tiles.filter((t) => t.kind === "html").length;
   const parts = [];
   if (images) parts.push(`${images} image${images === 1 ? "" : "s"}`);
+  if (videos) parts.push(`${videos} video${videos === 1 ? "" : "s"}`);
   if (notes) parts.push(`${notes} markdown file${notes === 1 ? "" : "s"}`);
   if (pages) parts.push(`${pages} HTML file${pages === 1 ? "" : "s"}`);
   return parts.join(", ");

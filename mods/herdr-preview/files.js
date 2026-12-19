@@ -635,6 +635,7 @@ export class FilesController {
       if (!ok) {
         await host.openHtmlInteractiveWindow(w.localHtml, w.title || w.name, w.baseDir, {
           url: w.url || undefined,
+          videoPath: w.localVideo || undefined,
           remoteMachine: w.remoteMachine ?? null,
           remoteRoot: w.remoteRoot ?? null,
         });
@@ -693,6 +694,7 @@ export class FilesController {
         try {
           const ok = await host.openHtmlInteractiveWindow(w.localHtml, w.title || w.name, w.baseDir, {
             url: w.url || undefined,
+            videoPath: w.localVideo || undefined,
             remoteMachine: w.remoteMachine ?? null,
             remoteRoot: w.remoteRoot ?? null,
             dock,
@@ -770,7 +772,7 @@ export class FilesController {
     const absPath = under(this.root, relPath);
     const cat = m.fileCategory(absPath);
 
-    // Images, Markdown, HTML, PDFs, Archives -> unified floating preview / external opener with Loading Pill!
+    // Images, Videos, Markdown, HTML, PDFs, Archives -> unified preview / external opener with Loading Pill!
     if (cat !== "code") {
       cx.spawn(async (cx) => {
         try {
@@ -781,6 +783,7 @@ export class FilesController {
               path: absPath,
               cwd: this.root,
               space: this.context?.space ?? null,
+              tab: activeTabId(),
             },
             cx,
           );
@@ -914,11 +917,13 @@ export class FilesController {
         ? "folder"
         : m.isImage(entry.name)
           ? "image"
-          : m.isMarkdown(entry.name)
-            ? "markdown"
-            : m.isHtml(entry.name)
-              ? "html"
-              : "file";
+          : m.isVideo(entry.name)
+            ? "video"
+            : m.isMarkdown(entry.name)
+              ? "markdown"
+              : m.isHtml(entry.name)
+                ? "html"
+                : "file";
 
       let row = h_flex()
         .id(`file-${path}`)
@@ -988,12 +993,14 @@ export class FilesController {
     if (this.web) {
       const w = this.web;
       const isLive = Boolean(w.isLiveUrl && w.url);
+      const isVideo = Boolean(w.isVideo && w.localVideo);
       const isRemote = Boolean(w.remoteMachine);
       const originText = isRemote ? `远端 · ${w.remoteMachine}` : "本地";
       const portMapNote = isLive && w.remapped ? `→:${w.localPort}` : null;
       const urlTooltip = isLive
         ? `${w.originalUrl || w.url}${w.remapped ? `\nLocal tunnel: ${w.url}` : ""}`
         : (w.path || w.name);
+      const kindIcon = isVideo ? "video" : isLive ? "forward" : "html";
 
       const hdrBtn = (id, ic, tip, onClick, active = false) =>
         h_flex()
@@ -1045,7 +1052,7 @@ export class FilesController {
                 .on_click((_e, cx) => this.closeWeb(cx))
                 .child("←"),
             )
-            .child(svg(icon(isLive ? "forward" : "html")).size(13.5).flex_none().text_color(isRemote ? t.accent : t.ansi2))
+            .child(svg(icon(kindIcon)).size(13.5).flex_none().text_color(isRemote ? t.accent : t.ansi2))
             .child(
               h_flex()
                 .flex_1()
@@ -1094,39 +1101,49 @@ export class FilesController {
                 .child(hdrBtn("web-nav-back", "prev", "Back", (cx) => this.webAction("back", cx)))
                 .child(hdrBtn("web-nav-fwd", "next", "Forward", (cx) => this.webAction("forward", cx))),
             )
-            .child(hdrBtn("web-reload", "refresh", "Reload page", (cx) => this.webAction("reload", cx)))
-            .child(
-              hdrBtn(
-                "web-fit",
-                "fit",
-                w.fit !== false ? "Aspect-fit scaling ON (click for 1:1)" : "1:1 scale (click for Aspect-fit)",
-                (cx) => this.webAction("toggleFit", cx),
-                w.fit !== false,
+            .child(hdrBtn("web-reload", "refresh", isVideo ? "Restart video" : "Reload page", (cx) => this.webAction("reload", cx)))
+            .when(!isVideo, (el) =>
+              el.child(
+                hdrBtn(
+                  "web-fit",
+                  "fit",
+                  w.fit !== false ? "Aspect-fit scaling ON (click for 1:1)" : "1:1 scale (click for Aspect-fit)",
+                  (cx) => this.webAction("toggleFit", cx),
+                  w.fit !== false,
+                ),
+              ),
+            )
+            .when(!isLive && !isVideo, (el) =>
+              el.child(
+                hdrBtn(
+                  "web-source",
+                  w.source ? "eye" : "code",
+                  w.source ? "Show rendered preview" : "View HTML source",
+                  (cx) => this.webAction("toggleSource", cx),
+                  w.source,
+                ),
               ),
             )
             .when(!isLive, (el) =>
-              el
-                .child(
-                  hdrBtn(
-                    "web-source",
-                    w.source ? "eye" : "code",
-                    w.source ? "Show rendered preview" : "View HTML source",
-                    (cx) => this.webAction("toggleSource", cx),
-                    w.source,
-                  ),
-                )
-                .child(
-                  hdrBtn(
-                    "web-folder",
-                    "folder",
-                    w.remoteMachine ? "Open cached folder in Finder" : "Open containing folder in Finder",
-                    (cx) => this.webAction("folder", cx),
-                  ),
+              el.child(
+                hdrBtn(
+                  "web-folder",
+                  "folder",
+                  w.remoteMachine ? "Open cached folder in Finder" : "Open containing folder in Finder",
+                  (cx) => this.webAction("folder", cx),
                 ),
+              ),
             )
             .child(hdrBtn("web-float", "window", "Pop out to floating window", (cx) => this.floatWeb(cx)))
-            .child(hdrBtn("web-browser", "external", "Open in system browser", (cx) => this.webAction("browser", cx)))
-            .child(hdrBtn("web-close", "x", "Close web preview", (cx) => this.closeWeb(cx, { hidePanel: true }))),
+            .child(
+              hdrBtn(
+                "web-browser",
+                "external",
+                isVideo ? "Open in default video app" : "Open in system browser",
+                (cx) => this.webAction("browser", cx),
+              ),
+            )
+            .child(hdrBtn("web-close", "x", isVideo ? "Close video preview" : "Close web preview", (cx) => this.closeWeb(cx, { hidePanel: true }))),
         )
         .child(
           v_flex()
@@ -1144,7 +1161,7 @@ export class FilesController {
               }
               this.syncDockedWeb(cx, { open: this.webLaunchedId !== this.web?.id });
             })
-            .child(div().text_size(12).text_color(t.dim).child(`Live WebView · ${w.name}`))
+            .child(div().text_size(12).text_color(t.dim).child(`${isVideo ? "Video Player" : "Live WebView"} · ${w.name}`))
             .child(
               h_flex()
                 .id("hp-web-float-fallback")

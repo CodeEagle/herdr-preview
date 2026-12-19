@@ -815,35 +815,74 @@ export async function fetchFile(machine, path, { maxBytes = m.MAX_FILE, sshDest,
 
   const tmp = `${local}.tmp-${Date.now().toString(36)}-${Math.floor(Math.random() * 0xffff).toString(16)}`;
   const failed = (e) => ({ code: -1, stderr: message(e) });
-  let bytes;
+  let bytes = null;
+  let actualSize = size;
   try {
     if (machine && size <= m.INLINE_MAX) {
       const r = await exec("/bin/sh", ["-c", BASE64, "sh", path], { on: machine, timeout: timeoutMs }).catch(failed);
       if (r.code !== 0) throw new Error(`Couldn't copy ${base} from ${machine}.`);
       bytes = m.decodeBase64(r.stdout);
       if (bytes.length !== size) throw new Error(`${base} changed while it was copied from ${machine}. Try again.`);
+      actualSize = bytes.length;
       await fs.writeFile(tmp, bytes);
+    } else if (machine) {
+      // Stream raw binary natively over `hc exec` (zero QuickJS base64/RAM overhead), falling back to `scp`.
+      const hcBin = await findHcBin();
+      const streamTimeout = Math.max(timeoutMs, 300_000);
+      const streamSh = 'hc=$1; m=$2; p=$3; dst=$4; exec "$hc" exec --on "$m" -- /bin/cat -- "$p" >"$dst"';
+      let copied = false;
+      if (hcBin) {
+        const sr = await exec("/bin/sh", ["-c", streamSh, "sh", hcBin, machine, path, tmp], { timeout: streamTimeout }).catch(failed);
+        if (sr.code === 0) {
+          const szOut = await exec("/bin/sh", ["-c", 'wc -c <"$1"', "sh", tmp], { timeout: 5000 }).catch(() => null);
+          const gotSize = szOut?.code === 0 ? m.parseSize(szOut.stdout) : null;
+          if (gotSize !== null && (gotSize === size || (size > 0 && gotSize > 0))) {
+            actualSize = gotSize;
+            copied = true;
+          }
+        }
+      }
+      if (!copied) {
+        await fs.unlink(tmp).catch(() => {});
+        let target = sshDest;
+        if (target === undefined) target = await sshTarget(machine);
+        if (!target) throw new Error(`Couldn't copy ${base} from ${machine} (and ${machine} has no direct ssh address).`);
+        const r = await exec("/usr/bin/scp", ["-q", "-o", "BatchMode=yes", "--", `${target}:${path}`, tmp], { timeout: streamTimeout }).catch(failed);
+        if (r.code !== 0) throw new Error(`Couldn't copy ${base} from ${machine}.`);
+        const szOut = await exec("/bin/sh", ["-c", 'wc -c <"$1"', "sh", tmp], { timeout: 5000 }).catch(() => null);
+        actualSize = szOut?.code === 0 ? (m.parseSize(szOut.stdout) ?? size) : size;
+      }
+      if (needBytes) {
+        bytes = await fs.readFile(tmp);
+        actualSize = bytes.length;
+      }
     } else {
-      let target = sshDest;
-      if (machine && target === undefined) target = await sshTarget(machine);
-      if (machine && !target) throw new Error(`${base} is over ${m.INLINE_MAX / 1048576} MB, and ${machine} has no ssh address to copy it with.`);
-      const r = machine
-        ? await exec("/usr/bin/scp", ["-q", "-o", "BatchMode=yes", "--", `${target}:${path}`, tmp], { timeout: Math.max(timeoutMs, 300_000) }).catch(failed)
-        : await exec("/bin/cp", ["--", path, tmp], { timeout: timeoutMs }).catch(failed);
-      if (r.code !== 0) throw new Error(`Couldn't copy ${base}${machine ? ` from ${machine}` : ""}.`);
-      bytes = await fs.readFile(tmp);
+      const r = await exec("/bin/cp", ["--", path, tmp], { timeout: timeoutMs }).catch(failed);
+      if (r.code !== 0) throw new Error(`Couldn't copy ${base}.`);
+      if (needBytes) {
+        bytes = await fs.readFile(tmp);
+        actualSize = bytes.length;
+      } else {
+        const szOut = await exec("/bin/sh", ["-c", 'wc -c <"$1"', "sh", tmp], { timeout: 5000 }).catch(() => null);
+        actualSize = szOut?.code === 0 ? (m.parseSize(szOut.stdout) ?? size) : size;
+      }
     }
-    if (bytes.length > maxBytes) {
+    if (actualSize > maxBytes) {
       throw new Error(`${base} exceeds the preview size limit.`);
     }
     if (machine) await quarantine(tmp);
     const mv = await exec("/bin/mv", ["-f", "--", tmp, local], { timeout: 5000 }).catch(() => null);
     if (mv?.code !== 0) {
-      await fs.writeFile(local, bytes);
+      if (bytes) {
+        await fs.writeFile(local, bytes);
+      } else {
+        const cp = await exec("/bin/cp", ["-f", "--", tmp, local], { timeout: 15_000 }).catch(() => null);
+        if (cp?.code !== 0) throw new Error(`Couldn't cache ${base} locally.`);
+      }
       if (machine) await quarantine(local);
       await fs.unlink(tmp).catch(() => {});
     }
-    return { local, rel, bytes, hash, size, cached: false };
+    return { local, rel, bytes: needBytes ? bytes : null, hash, size: actualSize, cached: false };
   } catch (e) {
     await fs.unlink(tmp).catch(() => {});
     throw e;
@@ -854,13 +893,23 @@ export async function sweepCache(days = 3) {
   const cutoff = Date.now() - days * 86_400_000;
   const names = await fs.readdir(cacheDir()).catch(() => []);
   for (const name of names) {
-    if (name === "by-hash" || name === "bundles") continue;
+    if (
+      name === "by-hash" ||
+      name === "bundles" ||
+      name === "remote-homes.json" ||
+      name === "path-index.json" ||
+      name.startsWith("ready-")
+    ) {
+      continue;
+    }
     const ts = m.cacheTime(name);
-    if (ts > 0 && ts < cutoff) {
+    if (ts > 1_600_000_000_000 && ts < cutoff) {
       const target = `${cacheDir()}/${name}`;
       await exec("/bin/rm", ["-rf", "--", target], { timeout: 5000 }).catch(() => fs.unlink(target).catch(() => {}));
     }
   }
+  // Clean up orphaned ready-*.flag files older than 1 hour.
+  await exec("/usr/bin/find", [cacheDir(), "-maxdepth", "1", "-name", "ready-*.flag", "-mmin", "+60", "-delete"], { timeout: 5000 }).catch(() => {});
   // Evict hash-cached files & bundles untouched for `days` days (LRU via mtime touched on cache hit).
   const d = String(Math.max(1, Math.floor(days)));
   await exec("/usr/bin/find", [byHashDir(), "-type", "f", "-mtime", `+${d}`, "-delete"], { timeout: 10_000 }).catch(() => {});
@@ -1067,12 +1116,14 @@ export async function openHtmlInteractiveWindow(localHtml, title, baseDir, opts 
   const dockStateFile = htmlDockStateFile();
   const appPath = `${binDir()}/HerdrPreview.app`;
   const directUrl = typeof opts.url === "string" && opts.url ? opts.url : null;
+  const directVideo = typeof opts.videoPath === "string" && opts.videoPath ? opts.videoPath : null;
   const isDocked = Boolean(opts.dock && opts.dock.width >= 120 && opts.dock.height >= 120);
 
   // Ultra-fast warm path via in-process TCP net.connect (< 2ms).
   const payload = JSON.stringify({
     htmlPath: localHtml || undefined,
     url: directUrl || undefined,
+    videoPath: directVideo || undefined,
     title: title || undefined,
     baseDir: baseDir || undefined,
     remoteMachine: opts.remoteMachine || undefined,
@@ -1121,7 +1172,11 @@ export async function openHtmlInteractiveWindow(localHtml, title, baseDir, opts 
 
   const readyApp = await ensureHtmlRenderApp();
   const bin = readyApp ? `${readyApp}/Contents/MacOS/html-render` : await ensureHtmlRenderBin();
-  const args = directUrl ? ["--window", "--url", directUrl] : ["--window", localHtml];
+  const args = directUrl
+    ? ["--window", "--url", directUrl]
+    : directVideo
+      ? ["--window", "--video", directVideo]
+      : ["--window", localHtml];
   if (title) args.push("--title", title);
   if (baseDir) args.push("--base-dir", baseDir);
   if (opts.remoteMachine && opts.remoteRoot && hcBin) {
@@ -1799,9 +1854,9 @@ async function openCodeFile(machine, path, extra = {}, loadId = null, current = 
     if (size > m.CODE_MAX) {
       throw new Error(`${base} is ${Math.round(size / 1048576)} MB · too large for text preview.`);
     }
-    // 1 MiB < size <= 2 MiB: copy via fetchFile and decode UTF-8
-    const got = await fetchFile(machine, actualPath, { maxBytes: m.CODE_MAX });
-    text = m.decodeUtf8(got.bytes);
+    // 1 MiB < size <= 2 MiB: copy via fetchFile and decode UTF-8 in native Rust
+    const got = await fetchFile(machine, actualPath, { maxBytes: m.CODE_MAX, needBytes: false });
+    text = await readUtf8Fast(got.local, got.bytes);
   }
 
   if (!current()) return;
@@ -2024,6 +2079,82 @@ export async function openFile(machine, path, extra = {}, current = () => true, 
     return;
   }
 
+  if (cat === "video") {
+    const t0 = Date.now();
+    const clickAge = extra.clickedAt ? t0 - extra.clickedAt : -1;
+    let localVideo = path;
+    let hit = true;
+    if (!machine) {
+      const probed = await probeFile(null, path, 10_000);
+      if (probed.size > m.VIDEO_MAX) {
+        throw new Error(`${m.baseName(path)} is ${Math.max(1, Math.round(probed.size / 1048576))} MB, above the video preview limit.`);
+      }
+    } else {
+      const got = await fetchFile(machine, path, { maxBytes: m.VIDEO_MAX, needBytes: false, timeoutMs: 180_000 });
+      localVideo = got.local;
+      hit = got.cached;
+    }
+    const tFetch = Date.now();
+    if (!current()) return;
+    throwIfCancelled(loadId);
+
+    const base = m.baseName(path);
+    const liveTitle = machine ? `${base} · 远端 · ${machine}` : `${base} · 本地`;
+    const here = shared("layout");
+    const activeSpaceObj = spaces().find((s) => s.active) ?? null;
+    const activeSpace = activeSpaceObj?.id ?? extra.space ?? null;
+    const activeTab = extra.tab ?? focused()?.tab ?? activeSpaceObj?.tabs?.find((t) => t.active)?.id ?? activeSpace;
+    if (!extra.forceWindow && here && hasFilesPanelInLayout()) {
+      const reqId = makeJobId();
+      const root = layout();
+      const panelNode = findNode(root, "panel");
+      const curPx = Number(panelNode?.size?.px) || 0;
+      const wasHidden = Boolean(panelNode?.hidden);
+      setShared(m.OPEN_WEB_KEY, {
+        id: reqId,
+        time: Date.now(),
+        layout: here,
+        space: activeSpace,
+        tab: activeTab,
+        autoOpenedPanel: wasHidden,
+        isVideo: true,
+        localVideo,
+        name: base,
+        title: liveTitle,
+        path,
+        localHtml: null,
+        baseDir: null,
+        remoteMachine: machine ?? null,
+        remoteRoot: null,
+      });
+      signalCodeReady();
+      run("layout.select", { stack: "panel-body", child: "files" });
+      run("layout.show", { id: "panel" });
+      if (curPx > 0 && curPx < 500) {
+        run("layout.resize", { id: "panel", px: 540 });
+      }
+      finishLoad(loadId);
+      const tOpen = Date.now();
+      logPerf(`video-dock ${machine ?? "local"}:${base} handoff=${clickAge}ms fetch=${tFetch - t0}ms open=${tOpen - tFetch}ms total=${tOpen - (extra.clickedAt || t0)}ms hit=${hit}`);
+      return;
+    }
+
+    const openedLive = await openHtmlInteractiveWindow(null, liveTitle, null, {
+      videoPath: localVideo,
+      waitReady: true,
+      loadId,
+      sleep,
+    }).catch(() => false);
+    if (!current()) return;
+    throwIfCancelled(loadId);
+    finishLoad(loadId);
+    logPerf(`video ${machine ?? "local"}:${base} handoff=${clickAge}ms fetch=${tFetch - t0}ms total=${Date.now() - (extra.clickedAt || t0)}ms hit=${hit}`);
+    if (!openedLive) {
+      if (!(await openInApp(localVideo))) throw new Error(`macOS couldn't open ${base}.`);
+    }
+    return;
+  }
+
   if (cat === "image") {
     const t0 = Date.now();
     const clickAge = extra.clickedAt ? t0 - extra.clickedAt : -1;
@@ -2084,7 +2215,7 @@ export async function openFile(machine, path, extra = {}, current = () => true, 
 // routing `.txt`/`.csv`/`.json`/`.log`/`.pdf` to external app or safe viewers, never running scripts).
 export async function openRemoteRequestFile(machine, path, extra = {}) {
   if (!m.opensHere(path)) {
-    throw new Error(`herdr-preview only auto-opens images, Markdown, HTML, PDFs and text files from remote commands, not ${m.baseName(path)}.`);
+    throw new Error(`herdr-preview only auto-opens images, videos, Markdown, HTML, PDFs and text files from remote commands, not ${m.baseName(path)}.`);
   }
   const loadId = beginLoad({
     name: m.baseName(path),
@@ -2337,6 +2468,7 @@ export async function consumeCliOpenRequest(f = null) {
       machine,
       cwd: req?.cwd ?? f?.cwd ?? null,
       space: req?.space ?? f?.space ?? null,
+      tab: req?.tab ?? f?.tab ?? null,
     },
   });
   if (target && typeof req === "object" && req?.forceWindow) target.forceWindow = true;
@@ -2551,7 +2683,9 @@ export async function openInApp(local) {
 }
 
 export async function openRemoteOrLocalInApp(machine, path) {
-  const local = machine ? (await fetchFile(machine, path)).local : path;
+  const local = machine
+    ? (await fetchFile(machine, path, { needBytes: false, maxBytes: m.isVideo(path) ? m.VIDEO_MAX : m.MAX_FILE })).local
+    : path;
   return openInApp(local);
 }
 
@@ -2755,6 +2889,7 @@ export async function directoryFiles(address, directory, scan) {
     directory,
     String(m.GALLERY_MAX),
     ...m.IMAGE_EXTS,
+    ...m.VIDEO_EXTS,
     ...m.MARKDOWN_EXTS,
     ...m.HTML_EXTS,
   ];
@@ -2769,6 +2904,7 @@ export async function directoryFiles(address, directory, scan) {
 }
 
 export async function thumbnail(machine, path) {
+  if (m.isVideo(path)) return { rel: null, size: null };
   const base = m.baseName(path);
   await fs.mkdir(byHashDir(), { recursive: true });
 
@@ -2787,7 +2923,7 @@ export async function thumbnail(machine, path) {
         return { rel: thumbRel, size: m.imageSize(bytes) };
       }
     }
-    const full = machine ? await fetchFile(machine, path, { maxBytes: m.HTML_MAX, probe }) : null;
+    const full = machine ? await fetchFile(machine, path, { maxBytes: m.HTML_MAX, probe, needBytes: false }) : null;
     const snapTmp = `${cacheDir()}/${m.cacheName(machine, path, Date.now())}.rawsnap.png`;
     try {
       const bin = await ensureHtmlRenderBin();
@@ -2820,7 +2956,7 @@ export async function thumbnail(machine, path) {
   }
 
   // Keep full image cached in by-hash/ so clicking the gallery tile opens instantly without re-downloading!
-  const full = machine ? await fetchFile(machine, path, { probe }) : null;
+  const full = machine ? await fetchFile(machine, path, { probe, needBytes: false }) : null;
   const r = await exec(
     "/usr/bin/sips",
     ["-Z", String(m.THUMB_PX), "-s", "format", "png", full?.local ?? path, "--out", thumbLocal],

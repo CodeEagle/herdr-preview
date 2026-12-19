@@ -548,23 +548,27 @@ export default class HerdrPreview extends View {
               ? "Preview MD"
               : cat === "image"
                 ? "Preview Image"
-                : cat === "download"
-                  ? `Save ${ext}`
-                  : cat === "code"
-                    ? "View code"
-                    : ext;
+                : cat === "video"
+                  ? "Play Video"
+                  : cat === "download"
+                    ? `Save ${ext}`
+                    : cat === "code"
+                      ? "View code"
+                      : ext;
         const fileIcon =
           cat === "download"
             ? "download"
             : cat === "image"
               ? "image"
-              : cat === "markdown"
-                ? "markdown"
-                : cat === "html"
-                  ? "html"
-                  : cat === "code"
-                    ? "code"
-                    : "external";
+              : cat === "video"
+                ? "video"
+                : cat === "markdown"
+                  ? "markdown"
+                  : cat === "html"
+                    ? "html"
+                    : cat === "code"
+                      ? "code"
+                      : "external";
         return {
           label,
           hint,
@@ -583,7 +587,7 @@ export default class HerdrPreview extends View {
     const files = this.filesList.map((path) => ({
       label: `Open ${m.baseName(path)}`,
       tip: machine ? `${machine}: ${path}` : path,
-      file: m.isMarkdown(path) ? "markdown" : m.isHtml(path) ? "html" : "image",
+      file: m.isMarkdown(path) ? "markdown" : m.isHtml(path) ? "html" : m.isVideo(path) ? "video" : "image",
       job: { kind: "file", machine, path, terminal: address, cwd },
       busy: this.busy === path,
     }));
@@ -603,7 +607,7 @@ export default class HerdrPreview extends View {
     if (address) {
       files.push({
         label: "All files…",
-        tip: "Every image, Markdown and HTML file this terminal printed",
+        tip: "Every image, video, Markdown and HTML file this terminal printed",
         file: "gallery",
         gallery: true,
         hint: this.count ? String(this.count) : "",
@@ -764,7 +768,7 @@ export default class HerdrPreview extends View {
     const fresh = [];
     const tiles = [...newestFirst].reverse().map((path) => {
       if (have.has(path)) return have.get(path);
-      const kind = m.isMarkdown(path) ? "markdown" : m.isHtml(path) ? "html" : "image";
+      const kind = m.isMarkdown(path) ? "markdown" : m.isHtml(path) ? "html" : m.isVideo(path) ? "video" : "image";
       const needsThumb = kind === "image" || kind === "html";
       const tile = { path, name: m.baseName(path), kind, state: needsThumb ? "wait" : "ready", thumb: null, w: 0, h: 0 };
       fresh.push(tile);
@@ -891,8 +895,8 @@ export default class HerdrPreview extends View {
           : this.problem
             ? "Check the connection and press R to retry."
             : p.directory
-              ? "No images, Markdown or HTML files in this folder."
-              : "This terminal hasn't printed the path of an image, Markdown or HTML file that's still there.",
+              ? "No images, videos, Markdown or HTML files in this folder."
+              : "This terminal hasn't printed the path of an image, video, Markdown or HTML file that's still there.",
       handle: this.handle,
       barHeight: host.BAR,
       closeHint: closeShortcutHint(),

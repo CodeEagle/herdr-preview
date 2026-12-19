@@ -16,6 +16,7 @@ private func fail(_ message: String, code: Int32 = 1) -> Never {
 private struct CommonOpts {
     let htmlPath: String
     let directUrl: String?
+    let videoPath: String?
     let baseDir: String?
     let remoteMachine: String?
     let remoteRoot: String?
@@ -79,7 +80,7 @@ private func parseArgs() -> Mode {
             }
         }
         return .snapshot(
-            common: CommonOpts(htmlPath: htmlPath, directUrl: nil, baseDir: baseDir, remoteMachine: remoteMachine, remoteRoot: remoteRoot, hcBin: hcBin),
+            common: CommonOpts(htmlPath: htmlPath, directUrl: nil, videoPath: nil, baseDir: baseDir, remoteMachine: remoteMachine, remoteRoot: remoteRoot, hcBin: hcBin),
             outPng: outPng,
             width: width,
             maxHeight: maxHeight
@@ -89,10 +90,15 @@ private func parseArgs() -> Mode {
         guard args.count >= 2 else { fail("Missing arguments for --window") }
         var htmlPath = ""
         var directUrl: String? = nil
+        var videoPath: String? = nil
         var i = 1
         if args[1] == "--url" {
             guard args.count >= 3 else { fail("Missing URL after --url") }
             directUrl = args[2]
+            i = 3
+        } else if args[1] == "--video" {
+            guard args.count >= 3 else { fail("Missing path after --video") }
+            videoPath = args[2]
             i = 3
         } else {
             htmlPath = args[1]
@@ -113,6 +119,9 @@ private func parseArgs() -> Mode {
             case "--url":
                 guard i + 1 < args.count else { fail("Missing --url") }
                 directUrl = args[i + 1]; i += 2
+            case "--video":
+                guard i + 1 < args.count else { fail("Missing --video") }
+                videoPath = args[i + 1]; i += 2
             case "--title":
                 guard i + 1 < args.count else { fail("Missing --title") }
                 title = args[i + 1]; i += 2
@@ -163,7 +172,7 @@ private func parseArgs() -> Mode {
             ? DockSpec(width: dockW!, height: dockH!, rightInset: dockRight, bottomInset: dockBottom, visible: true, cornerRadius: dockRadius)
             : nil
         return .window(
-            common: CommonOpts(htmlPath: htmlPath, directUrl: directUrl, baseDir: baseDir, remoteMachine: remoteMachine, remoteRoot: remoteRoot, hcBin: hcBin),
+            common: CommonOpts(htmlPath: htmlPath, directUrl: directUrl, videoPath: videoPath, baseDir: baseDir, remoteMachine: remoteMachine, remoteRoot: remoteRoot, hcBin: hcBin),
             title: title,
             readyFile: readyFile,
             pidFile: pidFile,
@@ -184,12 +193,14 @@ private final class LocalHTTPServer {
     var baseUrl: URL
     var htmlUrl: URL
     var directUrl: URL?
+    var videoUrl: URL?
     var remoteMachine: String?
     var remoteRoot: String?
     var hcBin: String?
     var onOpenRequest: ((CommonOpts, String?, DockSpec?, String?) -> Void)?
     var onDockRequest: (([String: Any]) -> Void)?
     private(set) var port: UInt16 = 0
+    private var mediaGen: Int = 1
     private var listenFd: Int32 = -1
     private var stopped = false
     private let queue = DispatchQueue(label: "herdr-preview.http", attributes: .concurrent)
@@ -201,6 +212,11 @@ private final class LocalHTTPServer {
             self.directUrl = parsed
         } else {
             self.directUrl = nil
+        }
+        if let vp = common.videoPath, !vp.isEmpty {
+            self.videoUrl = URL(fileURLWithPath: vp).standardizedFileURL.resolvingSymlinksInPath()
+        } else {
+            self.videoUrl = nil
         }
         let pathStr = common.htmlPath.isEmpty ? "/dev/null" : common.htmlPath
         self.htmlUrl = URL(fileURLWithPath: pathStr).standardizedFileURL.resolvingSymlinksInPath()
@@ -216,10 +232,16 @@ private final class LocalHTTPServer {
 
     func reconfigure(common: CommonOpts) {
         configLock.lock()
+        mediaGen += 1
         if let u = common.directUrl, !u.isEmpty, let parsed = URL(string: u) {
             self.directUrl = parsed
         } else {
             self.directUrl = nil
+        }
+        if let vp = common.videoPath, !vp.isEmpty {
+            self.videoUrl = URL(fileURLWithPath: vp).standardizedFileURL.resolvingSymlinksInPath()
+        } else {
+            self.videoUrl = nil
         }
         let pathStr = common.htmlPath.isEmpty ? "/dev/null" : common.htmlPath
         self.htmlUrl = URL(fileURLWithPath: pathStr).standardizedFileURL.resolvingSymlinksInPath()
@@ -244,11 +266,30 @@ private final class LocalHTTPServer {
         return live
     }
 
+    var isVideoMode: Bool {
+        configLock.lock()
+        let vid = (videoUrl != nil)
+        configLock.unlock()
+        return vid
+    }
+
+    var activeFileUrl: URL? {
+        configLock.lock()
+        let u = videoUrl ?? (directUrl == nil ? htmlUrl : nil)
+        configLock.unlock()
+        return u
+    }
+
     var entryURL: URL {
         configLock.lock()
         if let du = directUrl {
             configLock.unlock()
             return du
+        }
+        if videoUrl != nil {
+            let gen = mediaGen
+            configLock.unlock()
+            return URL(string: "http://127.0.0.1:\(port)/__herdr_video__?v=\(gen)")!
         }
         let bUrl = baseUrl
         let hUrl = htmlUrl
@@ -349,6 +390,7 @@ private final class LocalHTTPServer {
         var raw = Data()
         var headerEnd: Int? = nil
         var contentLength = 0
+        var rangeHeader: String? = nil
         while raw.count < 65536 {
             let n = Darwin.read(fd, &buf, buf.count)
             if n <= 0 { break }
@@ -361,10 +403,21 @@ private final class LocalHTTPServer {
                         let lower = line.lowercased()
                         if lower.hasPrefix("content-length:") {
                             contentLength = Int(lower.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)) ?? 0
+                        } else if lower.hasPrefix("range:") {
+                            rangeHeader = String(line.dropFirst("range:".count)).trimmingCharacters(in: .whitespaces)
                         }
                     }
                 } else if let range = raw.range(of: Data("\n\n".utf8)) {
                     headerEnd = range.upperBound
+                    let hdr = String(decoding: raw[0..<range.lowerBound], as: UTF8.self)
+                    for line in hdr.split(separator: "\n") {
+                        let lower = line.lowercased()
+                        if lower.hasPrefix("content-length:") {
+                            contentLength = Int(lower.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)) ?? 0
+                        } else if lower.hasPrefix("range:") {
+                            rangeHeader = String(line.dropFirst("range:".count)).trimmingCharacters(in: .whitespaces)
+                        }
+                    }
                 }
             }
             if let end = headerEnd, raw.count >= end + contentLength { break }
@@ -392,13 +445,18 @@ private final class LocalHTTPServer {
                let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
                 let htmlPath = (obj["htmlPath"] as? String) ?? ""
                 let directUrl = (obj["url"] as? String)
-                guard !htmlPath.isEmpty || (directUrl != nil && !directUrl!.isEmpty) else {
+                let videoPath = (obj["videoPath"] as? String)
+                let hasTarget = !htmlPath.isEmpty
+                    || (directUrl != nil && !directUrl!.isEmpty)
+                    || (videoPath != nil && !videoPath!.isEmpty)
+                guard hasTarget else {
                     sendResponse(fd, status: "400 Bad Request", contentType: "text/plain; charset=utf-8", body: Data("Bad payload".utf8), headOnly: false)
                     return
                 }
                 let common = CommonOpts(
                     htmlPath: htmlPath,
                     directUrl: directUrl,
+                    videoPath: videoPath,
                     baseDir: obj["baseDir"] as? String,
                     remoteMachine: obj["remoteMachine"] as? String,
                     remoteRoot: obj["remoteRoot"] as? String,
@@ -438,6 +496,87 @@ private final class LocalHTTPServer {
             } else {
                 sendResponse(fd, status: "400 Bad Request", contentType: "text/plain; charset=utf-8", body: Data("Bad payload".utf8), headOnly: false)
             }
+            return
+        }
+
+        if pathOnly == "/__herdr_video__" {
+            configLock.lock()
+            let vUrl = videoUrl
+            let gen = mediaGen
+            configLock.unlock()
+            let fileName = (vUrl?.lastPathComponent ?? "video")
+                .replacingOccurrences(of: "&", with: "&amp;")
+                .replacingOccurrences(of: "<", with: "&lt;")
+                .replacingOccurrences(of: ">", with: "&gt;")
+            let page = """
+            <!doctype html><html><head><meta charset="utf-8"><title>\(fileName)</title><style>
+            html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#0b0d12;color:#e5e7eb;font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif;user-select:none}
+            .stage{position:relative;width:100vw;height:100vh;display:flex;align-items:center;justify-content:center;background:#0b0d12}
+            video{width:100%;height:100%;object-fit:contain;outline:none;background:#0b0d12}
+            .hud{position:fixed;top:10px;right:10px;display:flex;align-items:center;gap:6px;padding:4px 8px;border-radius:8px;background:rgba(17,19,24,.78);backdrop-filter:blur(10px);border:1px solid rgba(255,255,255,.12);font-size:11px;color:#cbd5e1;opacity:0;transition:opacity .18s ease;z-index:10}
+            .stage:hover .hud,.hud:focus-within,.hud.show{opacity:1}
+            .hud button{appearance:none;border:1px solid rgba(255,255,255,.16);background:rgba(255,255,255,.07);color:#f1f5f9;border-radius:5px;padding:2px 7px;font-size:11px;cursor:pointer;font-variant-numeric:tabular-nums}
+            .hud button:hover{background:rgba(255,255,255,.18)}
+            .hud button.on{background:rgba(56,189,248,.24);border-color:rgba(56,189,248,.6);color:#7dd3fc}
+            .err{display:none;position:fixed;inset:0;padding:24px;flex-direction:column;align-items:center;justify-content:center;gap:10px;text-align:center;background:#0b0d12;z-index:20}
+            .err.show{display:flex}
+            .err h3{margin:0;font-size:14px;font-weight:600;color:#f8fafc}
+            .err p{margin:0;max-width:420px;font-size:12px;line-height:1.5;color:#94a3b8}
+            </style></head><body>
+            <div class="stage">
+              <video id="v" controls autoplay playsinline preload="metadata" src="/__herdr_media__?v=\(gen)"></video>
+              <div class="hud" id="hud">
+                <span id="meta">Loading…</span>
+                <button id="rate" title="Cycle playback speed ([ / ])">1×</button>
+                <button id="loop" title="Toggle loop (L)">Loop</button>
+              </div>
+              <div class="err" id="err">
+                <h3>Unable to decode this video in WebKit</h3>
+                <p>Some containers or codecs (such as MKV / VP9 / AV1) require an external player. Click the Open App (↗) button in the toolbar to play <b>\(fileName)</b> in QuickTime, IINA, or VLC.</p>
+              </div>
+            </div>
+            <script>
+            (function(){
+              var v=document.getElementById('v'), meta=document.getElementById('meta'), rateBtn=document.getElementById('rate'), loopBtn=document.getElementById('loop'), err=document.getElementById('err'), hud=document.getElementById('hud');
+              var rates=[0.5,0.75,1,1.25,1.5,2], ri=2;
+              function fmt(s){ if(!isFinite(s)||s<0)return ''; var m=Math.floor(s/60), r=Math.floor(s%60), h=Math.floor(m/60); m%=60; return h>0?(h+':'+String(m).padStart(2,'0')+':'+String(r).padStart(2,'0')):(m+':'+String(r).padStart(2,'0')); }
+              function updMeta(){ var parts=[]; if(v.videoWidth&&v.videoHeight)parts.push(v.videoWidth+'×'+v.videoHeight); if(isFinite(v.duration)&&v.duration>0)parts.push(fmt(v.duration)); meta.textContent=parts.join(' · ')||'Ready'; }
+              function setRate(idx){ ri=(idx+rates.length)%rates.length; v.playbackRate=rates[ri]; rateBtn.textContent=rates[ri]+'×'; }
+              v.addEventListener('loadedmetadata', updMeta);
+              v.addEventListener('error', function(){ err.classList.add('show'); });
+              rateBtn.addEventListener('click', function(e){ e.stopPropagation(); setRate(ri+1); });
+              loopBtn.addEventListener('click', function(e){ e.stopPropagation(); v.loop=!v.loop; loopBtn.classList.toggle('on', v.loop); });
+              var hudTimer=null;
+              function flashHud(){ hud.classList.add('show'); clearTimeout(hudTimer); hudTimer=setTimeout(function(){ hud.classList.remove('show'); }, 1500); }
+              document.addEventListener('keydown', function(e){
+                if(e.metaKey||e.ctrlKey||e.altKey)return;
+                var k=e.key.toLowerCase();
+                if(k===' '||k==='k'){ e.preventDefault(); if(v.paused)v.play().catch(function(){}); else v.pause(); flashHud(); }
+                else if(e.key==='ArrowLeft'){ e.preventDefault(); v.currentTime=Math.max(0, v.currentTime-5); flashHud(); }
+                else if(e.key==='ArrowRight'){ e.preventDefault(); v.currentTime=Math.min(v.duration||0, v.currentTime+5); flashHud(); }
+                else if(k==='j'){ e.preventDefault(); v.currentTime=Math.max(0, v.currentTime-10); flashHud(); }
+                else if(k==='l'){ e.preventDefault(); v.loop=!v.loop; loopBtn.classList.toggle('on', v.loop); flashHud(); }
+                else if(k==='m'){ e.preventDefault(); v.muted=!v.muted; flashHud(); }
+                else if(k==='['){ e.preventDefault(); setRate(Math.max(0, ri-1)); flashHud(); }
+                else if(k===']'){ e.preventDefault(); setRate(Math.min(rates.length-1, ri+1)); flashHud(); }
+                else if(k>='0'&&k<='9'&&isFinite(v.duration)&&v.duration>0){ e.preventDefault(); v.currentTime=v.duration*(Number(k)/10); flashHud(); }
+              });
+            })();
+            </script></body></html>
+            """
+            sendResponse(fd, status: "200 OK", contentType: "text/html; charset=utf-8", body: Data(page.utf8), headOnly: method == "HEAD")
+            return
+        }
+
+        if pathOnly == "/__herdr_media__" {
+            configLock.lock()
+            let vUrl = videoUrl
+            configLock.unlock()
+            guard let targetUrl = vUrl, FileManager.default.isReadableFile(atPath: targetUrl.path) else {
+                sendResponse(fd, status: "404 Not Found", contentType: "text/plain; charset=utf-8", body: Data("Not Found".utf8), headOnly: method == "HEAD")
+                return
+            }
+            streamFile(fd, url: targetUrl, rangeHeader: rangeHeader, headOnly: method == "HEAD")
             return
         }
 
@@ -484,12 +623,11 @@ private final class LocalHTTPServer {
             _ = fetchRemoteAssetOnDemand(relPath: relPath, localDest: candidate)
         }
 
-        guard let data = try? Data(contentsOf: candidate) else {
+        guard FileManager.default.isReadableFile(atPath: candidate.path) else {
             sendResponse(fd, status: "404 Not Found", contentType: "text/plain; charset=utf-8", body: Data("Not Found".utf8), headOnly: method == "HEAD")
             return
         }
-        let mime = mimeType(for: candidate.pathExtension.lowercased())
-        sendResponse(fd, status: "200 OK", contentType: mime, body: data, headOnly: method == "HEAD")
+        streamFile(fd, url: candidate, rangeHeader: rangeHeader, headOnly: method == "HEAD")
     }
 
     private func fetchRemoteAssetOnDemand(relPath: String, localDest: URL) -> Bool {
@@ -538,24 +676,109 @@ private final class LocalHTTPServer {
         }
     }
 
-    private func sendResponse(_ fd: Int32, status: String, contentType: String, body: Data, headOnly: Bool) {
-        let header = "HTTP/1.1 \(status)\r\nContent-Type: \(contentType)\r\nContent-Length: \(body.count)\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
-        writeAll(fd, Data(header.utf8))
-        if !headOnly && !body.isEmpty {
-            writeAll(fd, body)
+    private func streamFile(_ fd: Int32, url: URL, rangeHeader: String?, headOnly: Bool) {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let totalSize = (attrs[.size] as? NSNumber)?.int64Value,
+              totalSize >= 0 else {
+            sendResponse(fd, status: "404 Not Found", contentType: "text/plain; charset=utf-8", body: Data("Not Found".utf8), headOnly: headOnly)
+            return
+        }
+        let mime = mimeType(for: url.pathExtension.lowercased())
+        if totalSize == 0 {
+            let header = "HTTP/1.1 200 OK\r\nContent-Type: \(mime)\r\nContent-Length: 0\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+            _ = writeAll(fd, Data(header.utf8))
+            return
+        }
+
+        var start: Int64 = 0
+        var end: Int64 = totalSize - 1
+        var isPartial = false
+
+        if let rh = rangeHeader, rh.lowercased().hasPrefix("bytes=") {
+            let spec = rh.dropFirst("bytes=".count).split(separator: ",", maxSplits: 1).first.map(String.init) ?? ""
+            let bounds = spec.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
+            if bounds.count == 2 {
+                let sStr = bounds[0].trimmingCharacters(in: .whitespaces)
+                let eStr = bounds[1].trimmingCharacters(in: .whitespaces)
+                var valid = false
+                if sStr.isEmpty, let suffix = Int64(eStr), suffix > 0 {
+                    start = max(0, totalSize - suffix)
+                    end = totalSize - 1
+                    valid = true
+                } else if let s = Int64(sStr), s >= 0, s < totalSize {
+                    start = s
+                    if eStr.isEmpty {
+                        // Cap open-ended range chunks to 8 MB so AVFoundation / WKWebView gets fast seek responses.
+                        end = min(totalSize - 1, start + 8 * 1024 * 1024 - 1)
+                        valid = true
+                    } else if let e = Int64(eStr), e >= start {
+                        end = min(totalSize - 1, e)
+                        valid = true
+                    }
+                }
+                if valid {
+                    isPartial = true
+                } else {
+                    let hdr = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */\(totalSize)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    _ = writeAll(fd, Data(hdr.utf8))
+                    return
+                }
+            }
+        }
+
+        let contentLength = end - start + 1
+        let status = isPartial ? "206 Partial Content" : "200 OK"
+        var header = "HTTP/1.1 \(status)\r\nContent-Type: \(mime)\r\nContent-Length: \(contentLength)\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\nConnection: close\r\n"
+        if isPartial {
+            header += "Content-Range: bytes \(start)-\(end)/\(totalSize)\r\n"
+        }
+        header += "\r\n"
+        guard writeAll(fd, Data(header.utf8)) else { return }
+        if headOnly { return }
+
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return }
+        defer { try? handle.close() }
+        do {
+            if start > 0 {
+                try handle.seek(toOffset: UInt64(start))
+            }
+            var remaining = contentLength
+            let chunkSize = 262_144
+            while remaining > 0 {
+                let toRead = Int(min(Int64(chunkSize), remaining))
+                guard let chunk = try handle.read(upToCount: toRead), !chunk.isEmpty else { break }
+                if !writeAll(fd, chunk) { break }
+                remaining -= Int64(chunk.count)
+            }
+        } catch {
+            return
         }
     }
 
-    private func writeAll(_ fd: Int32, _ data: Data) {
+    private func sendResponse(_ fd: Int32, status: String, contentType: String, body: Data, headOnly: Bool) {
+        let header = "HTTP/1.1 \(status)\r\nContent-Type: \(contentType)\r\nContent-Length: \(body.count)\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+        guard writeAll(fd, Data(header.utf8)) else { return }
+        if !headOnly && !body.isEmpty {
+            _ = writeAll(fd, body)
+        }
+    }
+
+    @discardableResult
+    private func writeAll(_ fd: Int32, _ data: Data) -> Bool {
+        var ok = true
         data.withUnsafeBytes { raw in
             guard let ptr = raw.baseAddress else { return }
             var sent = 0
             while sent < data.count {
                 let w = Darwin.write(fd, ptr.advanced(by: sent), data.count - sent)
-                if w <= 0 { break }
+                if w <= 0 {
+                    ok = false
+                    break
+                }
                 sent += w
             }
         }
+        return ok
     }
 
     private func mimeType(for ext: String) -> String {
@@ -577,10 +800,17 @@ private final class LocalHTTPServer {
         case "ttf": return "font/ttf"
         case "otf": return "font/otf"
         case "mp3": return "audio/mpeg"
+        case "m4a": return "audio/mp4"
+        case "aac": return "audio/aac"
+        case "flac": return "audio/flac"
         case "wav": return "audio/wav"
         case "ogg": return "audio/ogg"
         case "mp4": return "video/mp4"
+        case "m4v": return "video/x-m4v"
+        case "mov": return "video/quicktime"
         case "webm": return "video/webm"
+        case "ogv": return "video/ogg"
+        case "mkv": return "video/x-matroska"
         case "xml": return "application/xml; charset=utf-8"
         case "csv": return "text/csv; charset=utf-8"
         case "md", "markdown", "txt": return "text/plain; charset=utf-8"
@@ -858,8 +1088,13 @@ private final class InteractiveController: NSObject, NSApplicationDelegate, NSWi
     var webView: WKWebView?
     var titleLabel: NSTextField?
     var zoomLabel: NSTextField?
+    var backBtn: NSButton?
+    var fwdBtn: NSButton?
+    var zoomOutBtn: NSButton?
+    var zoomInBtn: NSButton?
     var sourceBtn: NSButton?
     var folderBtn: NSButton?
+    var browserBtn: NSButton?
     var pinBtn: NSButton?
     var dockBtn: NSButton?
     var alwaysOnTop = true
@@ -1141,14 +1376,31 @@ private final class InteractiveController: NSObject, NSApplicationDelegate, NSWi
             } else {
                 stopDockTracking()
                 dockWindow?.orderOut(nil)
+                if server.isVideoMode {
+                    webView?.evaluateJavaScript("var v=document.getElementById('v');if(v&&!v.paused)v.pause();", completionHandler: nil)
+                }
             }
         }
     }
 
+    private func updateToolbarForMode() {
+        let isLive = server.isLiveUrl
+        let isVideo = server.isVideoMode
+        backBtn?.isHidden = isVideo
+        fwdBtn?.isHidden = isVideo
+        zoomOutBtn?.isHidden = isVideo
+        zoomLabel?.isHidden = isVideo
+        zoomInBtn?.isHidden = isVideo
+        sourceBtn?.isHidden = isLive || isVideo
+        folderBtn?.isHidden = isLive
+        browserBtn?.title = isVideo ? "Open App ↗" : "Browser ↗"
+        browserBtn?.toolTip = isVideo ? "Open video in default app (QuickTime / IINA / VLC)" : "Open live page in system browser"
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
-        if !server.isLiveUrl {
-            guard FileManager.default.isReadableFile(atPath: server.htmlUrl.path) else {
-                fail("HTML file is not readable: \(server.htmlUrl.path)")
+        if let fUrl = server.activeFileUrl {
+            guard FileManager.default.isReadableFile(atPath: fUrl.path) else {
+                fail("File is not readable: \(fUrl.path)")
             }
         }
         guard server.start() else {
@@ -1190,7 +1442,7 @@ private final class InteractiveController: NSObject, NSApplicationDelegate, NSWi
             backing: .buffered,
             defer: false
         )
-        let displayTitle = customTitle ?? server.htmlUrl.lastPathComponent
+        let displayTitle = customTitle ?? server.activeFileUrl?.lastPathComponent ?? server.entryURL.absoluteString
         win.title = displayTitle
         win.center()
         win.delegate = self
@@ -1221,7 +1473,9 @@ private final class InteractiveController: NSObject, NSApplicationDelegate, NSWi
         stack.autoresizingMask = [.width]
 
         let backBtn = makeButton("←", tip: "Back", action: #selector(goBack))
+        self.backBtn = backBtn
         let fwdBtn = makeButton("→", tip: "Forward", action: #selector(goForward))
+        self.fwdBtn = fwdBtn
         let reloadBtn = makeButton("↻", tip: "Reload (⌘R)", action: #selector(reloadPage))
 
         let label = NSTextField(labelWithString: displayTitle)
@@ -1233,12 +1487,14 @@ private final class InteractiveController: NSObject, NSApplicationDelegate, NSWi
         self.titleLabel = label
 
         let zoomOutBtn = makeButton("−", tip: "Zoom out (⌘-)", action: #selector(zoomOut))
+        self.zoomOutBtn = zoomOutBtn
         let zoomText = NSTextField(labelWithString: "100%")
         zoomText.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
         zoomText.textColor = .secondaryLabelColor
         zoomText.alignment = .center
         self.zoomLabel = zoomText
         let zoomInBtn = makeButton("+", tip: "Zoom in (⌘+)", action: #selector(zoomIn))
+        self.zoomInBtn = zoomInBtn
 
         let dockBtn = makeButton("Dock ⇤", tip: "Dock back into Herdr right sidebar", action: #selector(snapToDock))
         dockBtn.isHidden = (dockSpec == nil)
@@ -1248,12 +1504,12 @@ private final class InteractiveController: NSObject, NSApplicationDelegate, NSWi
         pinBtn.state = alwaysOnTop ? .on : .off
         self.pinBtn = pinBtn
         let srcBtn = makeButton("Source", tip: "Toggle HTML source view", action: #selector(toggleSource))
-        srcBtn.isHidden = server.isLiveUrl
         self.sourceBtn = srcBtn
         let folderBtn = makeButton("Folder", tip: "Open containing folder in Finder (⇧⌘R)", action: #selector(revealInFolder))
-        folderBtn.isHidden = server.isLiveUrl
         self.folderBtn = folderBtn
         let browserBtn = makeButton("Browser ↗", tip: "Open live page in system browser", action: #selector(openInBrowser))
+        self.browserBtn = browserBtn
+        updateToolbarForMode()
 
         for v in [backBtn, fwdBtn, reloadBtn, label, zoomOutBtn, zoomText, zoomInBtn, dockBtn, pinBtn, srcBtn, folderBtn, browserBtn] {
             stack.addArrangedSubview(v)
@@ -1289,6 +1545,7 @@ private final class InteractiveController: NSObject, NSApplicationDelegate, NSWi
         // Shared WebView (re-parented cleanly between Docked & Floating with zero reload!)
         let config = WKWebViewConfiguration()
         config.defaultWebpagePreferences.allowsContentJavaScript = true
+        config.mediaTypesRequiringUserActionForPlayback = []
         config.preferences.setValue(true, forKey: "developerExtrasEnabled")
 
         let wv = WKWebView(frame: NSRect(x: 0, y: 0, width: winW, height: winH - barH), configuration: config)
@@ -1359,9 +1616,8 @@ private final class InteractiveController: NSObject, NSApplicationDelegate, NSWi
         fitRefH = 0
         fitMeasureGen += 1
         sourceBtn?.title = "Source"
-        sourceBtn?.isHidden = server.isLiveUrl
-        folderBtn?.isHidden = server.isLiveUrl
-        let displayTitle = title ?? (server.isLiveUrl ? server.entryURL.absoluteString : server.htmlUrl.lastPathComponent)
+        updateToolbarForMode()
+        let displayTitle = title ?? server.activeFileUrl?.lastPathComponent ?? server.entryURL.absoluteString
         floatingWindow?.title = displayTitle
         floatingWindow?.level = alwaysOnTop ? .floating : .normal
         titleLabel?.stringValue = displayTitle
@@ -1492,8 +1748,8 @@ private final class InteractiveController: NSObject, NSApplicationDelegate, NSWi
 
     private func applyCurrentFitZoom() {
         guard let wv = webView else { return }
-        if showingSource || !dockAutoFit || (!isDocked && fitRefW <= 0) {
-            if !isDocked && !showingSource {
+        if server.isVideoMode || showingSource || !dockAutoFit || (!isDocked && fitRefW <= 0) {
+            if !server.isVideoMode && !isDocked && !showingSource {
                 // In floating mode, keep user's manual zoom unless auto-fit shrinks an oversized fixed canvas.
                 if dockAutoFit && fitRefW > 0 {
                     let vp = currentWebViewportSize()
@@ -1525,7 +1781,7 @@ private final class InteractiveController: NSObject, NSApplicationDelegate, NSWi
     }
 
     private func measureAndApplyFitZoom() {
-        guard !isHiddenIdle, !showingSource, let wv = webView else { return }
+        guard !isHiddenIdle, !showingSource, !server.isVideoMode, let wv = webView else { return }
         let gen = fitMeasureGen
         let prevZoom = wv.pageZoom
         if abs(prevZoom - 1.0) > 0.001 {
@@ -1595,14 +1851,14 @@ private final class InteractiveController: NSObject, NSApplicationDelegate, NSWi
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard !isHiddenIdle else { return }
-        if !showingSource, let pageTitle = webView.title, !pageTitle.isEmpty {
-            let suffix = customTitle ?? server.htmlUrl.lastPathComponent
+        if !showingSource && !server.isVideoMode, let pageTitle = webView.title, !pageTitle.isEmpty {
+            let suffix = customTitle ?? server.activeFileUrl?.lastPathComponent ?? server.entryURL.absoluteString
             let full = pageTitle == suffix ? pageTitle : "\(pageTitle) — \(suffix)"
             floatingWindow?.title = full
             titleLabel?.stringValue = full
         }
         presentWindow(forceFocus: !isDocked)
-        if !showingSource {
+        if !showingSource && !server.isVideoMode {
             measureAndApplyFitZoom()
             let gen = fitMeasureGen
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
@@ -1657,7 +1913,7 @@ private final class InteractiveController: NSObject, NSApplicationDelegate, NSWi
     }
 
     @objc private func toggleSource() {
-        guard let wv = webView else { return }
+        guard !server.isLiveUrl, !server.isVideoMode, let wv = webView else { return }
         showingSource.toggle()
         sourceBtn?.title = showingSource ? "Preview" : "Source"
         if showingSource {
@@ -1670,11 +1926,15 @@ private final class InteractiveController: NSObject, NSApplicationDelegate, NSWi
     }
 
     @objc private func revealInFolder() {
-        guard !server.isLiveUrl else { return }
-        NSWorkspace.shared.activateFileViewerSelecting([server.htmlUrl])
+        guard let target = server.activeFileUrl else { return }
+        NSWorkspace.shared.activateFileViewerSelecting([target])
     }
 
     @objc private func openInBrowser() {
+        if server.isVideoMode, let vUrl = server.videoUrl {
+            NSWorkspace.shared.open(vUrl)
+            return
+        }
         NSWorkspace.shared.open(webView?.url ?? server.entryURL)
     }
 
@@ -1694,7 +1954,7 @@ private final class InteractiveController: NSObject, NSApplicationDelegate, NSWi
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         if controlFile != nil {
-            hideForReuse()
+            hideForReuse(reportClosed: true)
             return false
         }
         return true

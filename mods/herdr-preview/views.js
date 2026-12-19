@@ -399,7 +399,7 @@ function renderImageSegmentCard(t, prefix, seg, i, availW, act) {
   }
 
   const sized = seg.w > 0 && seg.h > 0 ? fit(seg.w, seg.h, availW, 640) : null;
-  const pic = sized ? image(seg.rel).w(sized.w).h(sized.h) : image(seg.rel).w_full().max_h(440);
+  const pic = sized ? image(seg.rel).w(sized.w).h(sized.h).flex_none() : image(seg.rel).w_full().max_h(440);
   const hasFooter = Boolean(seg.alt || sized || seg.href);
 
   return stop(
@@ -695,9 +695,9 @@ export function htmlViewer(ui) {
       const availW = Math.max(240, Math.floor((ui.body?.width ?? 900) - 24));
       const scaled = ui.fit && p.snapW > 0 && p.snapH > 0 ? fitWidth(p.snapW, p.snapH, availW) : null;
       const snapImg = scaled
-        ? image(p.snapshot).w(scaled.w).h(scaled.h)
+        ? image(p.snapshot).w(scaled.w).h(scaled.h).flex_none()
         : p.snapW > 0 && p.snapH > 0
-          ? image(p.snapshot).w(p.snapW).h(p.snapH)
+          ? image(p.snapshot).w(p.snapW).h(p.snapH).flex_none()
           : image(p.snapshot).w_full();
 
       body = div()
@@ -958,7 +958,16 @@ export const TILE_PIC_H = 124;
 
 function tile(t, it, i, ui) {
   const room = it.thumb ? fit(it.w, it.h, TILE_W - 12, TILE_PIC_H) : null;
-  const fallbackIcon = it.kind === "markdown" ? "markdown" : it.kind === "html" ? "html" : it.state === "failed" ? "x" : "image";
+  const fallbackIcon =
+    it.kind === "markdown"
+      ? "markdown"
+      : it.kind === "html"
+        ? "html"
+        : it.kind === "video"
+          ? "video"
+          : it.state === "failed"
+            ? "x"
+            : "image";
   const pic = it.thumb
     ? image(it.thumb).w(room.w).h(room.h).flex_none()
     : v_flex()
@@ -971,7 +980,7 @@ function tile(t, it, i, ui) {
             .text_color(t.dim)
             .when(it.state === "wait", (el) => el.loop("opacity", { from: 0.4, to: 1, period: 1100 })),
         )
-        .when(it.kind === "markdown" || it.kind === "html", (el) =>
+        .when(it.kind === "markdown" || it.kind === "html" || it.kind === "video", (el) =>
           el.child(div().text_size(10).text_color(t.dim).child(it.kind.toUpperCase())),
         );
   return stop(
