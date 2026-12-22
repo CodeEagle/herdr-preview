@@ -713,7 +713,13 @@ export class FilesController {
 
     if (this.lastDockPayloadKey === key) return;
     this.lastDockPayloadKey = key;
-    host.sendHtmlDock(dock).catch(() => {});
+    const expectedId = w.id;
+    host.sendHtmlDock(dock).then((ok) => {
+      if (!ok && this.web?.id === expectedId && this.webLaunchedId === expectedId) {
+        this.webLaunchedId = null;
+        this.lastDockPayloadKey = null;
+      }
+    }).catch(() => {});
   }
 
   consumeRequestedWeb(cx = null) {

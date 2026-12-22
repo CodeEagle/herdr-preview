@@ -1039,20 +1039,32 @@ private final class PreviewWindow: NSWindow {
     }
 }
 
-private struct HerdrWindowInfo {
+private struct HerdrDockSnapshot {
     let number: Int
     let bounds: CGRect
     let pid: pid_t
+    let occluded: Bool
+    let dockVisibleAboveHerdr: Bool
 }
 
-private func findHerdrWindow() -> HerdrWindowInfo? {
+private func inspectHerdrDockState(spec: DockSpec, dockWinNumber: Int) -> HerdrDockSnapshot? {
     let myPid = getpid()
     guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
         return nil
     }
-    var best: HerdrWindowInfo? = nil
+    var bestIdx = -1
+    var bestNum = 0
+    var bestBounds: CGRect = .zero
+    var bestPid: pid_t = 0
     var bestArea: CGFloat = 0
-    for w in list {
+    var myIdx: Int? = nil
+
+    for (idx, w) in list.enumerated() {
+        let num = (w[kCGWindowNumber as String] as? NSNumber)?.intValue ?? 0
+        if dockWinNumber > 0 && num == dockWinNumber {
+            myIdx = idx
+            continue
+        }
         let layer = (w[kCGWindowLayer as String] as? NSNumber)?.intValue ?? -1
         if layer != 0 { continue }
         let pid = pid_t((w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value ?? -1)
@@ -1065,11 +1077,51 @@ private func findHerdrWindow() -> HerdrWindowInfo? {
         let area = rect.width * rect.height
         if area > bestArea {
             bestArea = area
-            let num = (w[kCGWindowNumber as String] as? NSNumber)?.intValue ?? 0
-            best = HerdrWindowInfo(number: num, bounds: rect, pid: pid)
+            bestIdx = idx
+            bestNum = num
+            bestBounds = rect
+            bestPid = pid
         }
     }
-    return best
+    guard bestIdx >= 0 else { return nil }
+
+    // Exact CG-coordinate rectangle occupied by the docked WebView inside Herdr's right sidebar.
+    let dockCGRect = CGRect(
+        x: bestBounds.origin.x + bestBounds.size.width - spec.rightInset - spec.width,
+        y: bestBounds.origin.y + bestBounds.size.height - spec.bottomInset - spec.height,
+        width: spec.width,
+        height: spec.height
+    )
+
+    // Only hide the docked WebView when another normal app window ABOVE Herdr actually overlaps it.
+    // Windows on another monitor (or side-by-side without covering the sidebar) never hide the WebView!
+    var occluded = false
+    for idx in 0..<bestIdx {
+        let w = list[idx]
+        let layer = (w[kCGWindowLayer as String] as? NSNumber)?.intValue ?? -1
+        if layer != 0 { continue }
+        let pid = pid_t((w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value ?? -1)
+        if pid == myPid || pid == bestPid { continue }
+        let alpha = (w[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0
+        if alpha <= 0.01 { continue }
+        guard let bDict = w[kCGWindowBounds as String] as? [String: Any],
+              let rect = CGRect(dictionaryRepresentation: bDict as CFDictionary),
+              rect.width >= 60, rect.height >= 60 else { continue }
+        let inter = rect.intersection(dockCGRect)
+        if !inter.isNull && inter.width >= 16 && inter.height >= 16 {
+            occluded = true
+            break
+        }
+    }
+
+    let aboveHerdr = (myIdx != nil && myIdx! < bestIdx)
+    return HerdrDockSnapshot(
+        number: bestNum,
+        bounds: bestBounds,
+        pid: bestPid,
+        occluded: occluded,
+        dockVisibleAboveHerdr: aboveHerdr
+    )
 }
 
 private final class InteractiveController: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate {
@@ -1108,6 +1160,7 @@ private final class InteractiveController: NSObject, NSApplicationDelegate, NSWi
     var idleTimer: DispatchWorkItem?
     var dockTrackTimer: Timer?
     var lastDockFrame: NSRect = .zero
+    var lastDockCornerRadius: CGFloat = -1
     var lastHerdrWinNum: Int = 0
     var activityToken: NSObjectProtocol?
     private let toolbarHeight: CGFloat = 38
@@ -1186,7 +1239,7 @@ private final class InteractiveController: NSObject, NSApplicationDelegate, NSWi
 
     private func startDockTracking() {
         if dockTrackTimer != nil { return }
-        dockTrackTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
+        dockTrackTimer = Timer.scheduledTimer(withTimeInterval: 0.08, repeats: true) { [weak self] _ in
             self?.syncDockPosition(reorder: false)
         }
     }
@@ -1204,21 +1257,13 @@ private final class InteractiveController: NSObject, NSApplicationDelegate, NSWi
         return NSRect(x: cgX, y: primaryH - cgY - spec.height, width: spec.width, height: spec.height)
     }
 
-    private func isHerdrOrSelfFrontmost(herdrPid: pid_t) -> Bool {
-        guard let front = NSWorkspace.shared.frontmostApplication else { return false }
-        let pid = front.processIdentifier
-        if pid == herdrPid || pid == getpid() { return true }
-        let name = (front.localizedName ?? "").lowercased()
-        return name == "herdr" || name == "herdr-app" || name == "herdr preview"
-    }
-
     private func syncDockPosition(reorder: Bool) {
         guard isDocked, !isHiddenIdle, let dw = dockWindow, let spec = dockSpec else { return }
         if !spec.visible {
             if dw.isVisible { dw.orderOut(nil) }
             return
         }
-        guard let herdr = findHerdrWindow() else {
+        guard let herdr = inspectHerdrDockState(spec: spec, dockWinNumber: dw.windowNumber) else {
             if dw.isVisible { dw.orderOut(nil) }
             return
         }
@@ -1236,27 +1281,24 @@ private final class InteractiveController: NSObject, NSApplicationDelegate, NSWi
             }
             applyCurrentFitZoom()
         }
-        if let layer = dockRoot?.layer {
+        if abs(spec.cornerRadius - lastDockCornerRadius) > 0.5, let layer = dockRoot?.layer {
+            lastDockCornerRadius = spec.cornerRadius
             layer.cornerRadius = spec.cornerRadius
             layer.maskedCorners = [.layerMaxXMinYCorner]
             layer.masksToBounds = true
         }
-        // macOS WindowServer ignores cross-process `order(.above, relativeTo:)`.
-        // Float above Herdr while Herdr (or Herdr Preview) is frontmost, and drop to `.normal`
-        // when another app takes focus so we never cover Chrome/Slack/Finder.
-        let frontHerdr = isHerdrOrSelfFrontmost(herdrPid: herdr.pid)
-        let wantLevel: NSWindow.Level = frontHerdr ? .floating : .normal
-        if dw.level != wantLevel {
-            dw.level = wantLevel
-        }
-        if frontHerdr {
-            if reorder || !dw.isVisible || herdr.number != lastHerdrWinNum {
+        // Keep the docked WebView visible above Herdr whenever Herdr's sidebar isn't covered by
+        // another app window — even when another app is active on a second monitor or side-by-side!
+        // Only hide when another app window above Herdr actually overlaps the sidebar rectangle.
+        if herdr.occluded {
+            if dw.level != .normal { dw.level = .normal }
+            if dw.isVisible { dw.orderOut(nil) }
+        } else {
+            if dw.level != .floating { dw.level = .floating }
+            if reorder || !dw.isVisible || !herdr.dockVisibleAboveHerdr || herdr.number != lastHerdrWinNum {
                 lastHerdrWinNum = herdr.number
                 dw.orderFrontRegardless()
             }
-        } else if !dw.isVisible {
-            lastHerdrWinNum = herdr.number
-            dw.orderFront(nil)
         }
     }
 
@@ -1532,8 +1574,8 @@ private final class InteractiveController: NSObject, NSApplicationDelegate, NSWi
         dWin.hasShadow = false
         dWin.isOpaque = false
         dWin.backgroundColor = .clear
-        dWin.level = .normal
-        dWin.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+        dWin.level = .floating
+        dWin.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
 
         let dRoot = NSView(frame: NSRect(x: 0, y: 0, width: dockSpec?.width ?? 520, height: dockSpec?.height ?? 720))
         dRoot.autoresizingMask = [.width, .height]
