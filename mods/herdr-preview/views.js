@@ -360,11 +360,12 @@ export function viewer(ui) {
 // ---------------------------------------------------------------------------
 // Shared inline image card renderer for Markdown & HTML Reader modes
 
-function renderImageSegmentCard(t, prefix, seg, i, availW, act) {
+function renderImageSegmentCard(t, prefix, seg, i, availW, act, cardW = null) {
   if (!seg.rel) {
     return h_flex()
       .id(`${prefix}-img-err-${i}`)
-      .w_full()
+      .when(!cardW, (el) => el.w_full())
+      .when(Boolean(cardW), (el) => el.w(cardW).flex_none())
       .px(12)
       .py(10)
       .gap(9)
@@ -405,7 +406,8 @@ function renderImageSegmentCard(t, prefix, seg, i, availW, act) {
   return stop(
     v_flex()
       .id(`${prefix}-img-${i}`)
-      .w_full()
+      .when(!cardW, (el) => el.w_full())
+      .when(Boolean(cardW), (el) => el.w(cardW).flex_none())
       .p(10)
       .gap(6)
       .rounded(8)
@@ -542,18 +544,50 @@ export function markdownViewer(ui) {
       .w_full();
   } else {
     const segs = Array.isArray(p.segments) && p.segments.length ? p.segments : [{ type: "md", text: p.text ?? "" }];
-    const availW = Math.max(220, Math.floor((ui.body?.width ?? 780) - 68));
-    const children = segs.map((seg, i) => {
-      if (seg.type === "image") {
-        return renderImageSegmentCard(t, "ro-md", seg, i, availW, ui.act);
+    const contentW = Math.max(240, Math.floor((ui.body?.width ?? 780) - 44));
+    const availW = Math.max(220, contentW - 24);
+    const colCardW = Math.floor((contentW - 8) / 2);
+    const colImgW = Math.max(120, colCardW - 24);
+    const children = [];
+    for (let i = 0; i < segs.length; ) {
+      if (segs[i].type === "image") {
+        const startIdx = i;
+        const group = [];
+        while (i < segs.length && segs[i].type === "image") {
+          group.push({ seg: segs[i], idx: i });
+          i++;
+        }
+        if (group.length === 1) {
+          children.push(renderImageSegmentCard(t, "ro-md", group[0].seg, group[0].idx, availW, ui.act));
+        } else {
+          children.push(
+            h_flex()
+              .id(`ro-md-imggroup-${startIdx}`)
+              .w_full()
+              .flex_wrap()
+              .gap(8)
+              .items_start()
+              .children(
+                group.map(({ seg, idx }) => {
+                  const wide = !seg.rel || (seg.w > 0 && seg.w > colImgW * 1.45);
+                  return renderImageSegmentCard(t, "ro-md", seg, idx, wide ? availW : colImgW, ui.act, wide ? null : colCardW);
+                }),
+              ),
+          );
+        }
+        continue;
       }
-      return TextView.markdown(`ro-md-seg-${i}`, seg.text ?? "")
-        .selectable(true)
-        .on_link_click((url, cx) => ui.act.link(url, cx))
-        .w_full()
-        .text_size(13.5)
-        .text_color(t.foreground);
-    });
+      const seg = segs[i];
+      children.push(
+        TextView.markdown(`ro-md-seg-${i}`, seg.text ?? "")
+          .selectable(true)
+          .on_link_click((url, cx) => ui.act.link(url, cx))
+          .w_full()
+          .text_size(13.5)
+          .text_color(t.foreground),
+      );
+      i++;
+    }
 
     body = div()
       .id("ro-md-wrap")

@@ -127,4 +127,94 @@ test("resolveMarkdownTarget resolves relative, %20, absolute, ~, file://, http(s
     path: "/Users/lincoln/project/src/index.ts",
     line: 24,
   });
+
+  assert.deepEqual(resolveMarkdownTarget("sandbox:/workspace/renders/out%201.png", mdPath), {
+    kind: "file",
+    path: "/workspace/renders/out 1.png",
+  });
+});
+
+test("parseMarkdownSegments attaches inline [label](img) links after intact bullet items without chopping prose", () => {
+  const md = [
+    "### 1. 青绿山水国风视觉痛点",
+    "- **激活块**：[ui_v89b_dock_btn_active.png](file:///assets/ui_v89b_dock_btn_active.png) 内部模糊，与 [ui_v89a_pet_card_bg.png](file:///assets/ui_v89a_pet_card_bg.png) 割裂。",
+    "- **烟墨卡片**：[ui_nb_smoke_card.png](file:///assets/ui_nb_smoke_card.png) 边缘偏白。",
+    "- **纯代码行**：[main.tsx](file:///src/main.tsx) 与 `bare_code.png` 和 `[fake](file:///fake.png)` 以及 [px_*.png](file:///assets/px_*.png) 不应抽图。",
+    "- **反引号标签**：[`ui_chip.png`](file:///assets/ui_chip.png) 应正常抽图。",
+  ].join("\n");
+
+  const segs = parseMarkdownSegments(md, "/docs/ledger.md");
+  const imgs = segs.filter((s) => s.type === "image");
+  assert.equal(imgs.length, 4);
+  assert.deepEqual(
+    imgs.map((s) => ({ src: s.src, alt: s.alt, fromLink: s.fromLink })),
+    [
+      { src: "file:///assets/ui_v89b_dock_btn_active.png", alt: "ui_v89b_dock_btn_active.png", fromLink: true },
+      { src: "file:///assets/ui_v89a_pet_card_bg.png", alt: "ui_v89a_pet_card_bg.png", fromLink: true },
+      { src: "file:///assets/ui_nb_smoke_card.png", alt: "ui_nb_smoke_card.png", fromLink: true },
+      { src: "file:///assets/ui_chip.png", alt: "ui_chip.png", fromLink: true },
+    ],
+  );
+
+  // First bullet stays completely intact in segment 0, followed immediately by its 2 linked images
+  assert.equal(segs[0].type, "md");
+  assert.match(segs[0].text, /内部模糊，与 \[ui_v89a_pet_card_bg\.png\]/);
+  assert.equal(segs[1].type, "image");
+  assert.equal(segs[2].type, "image");
+  assert.equal(segs[3].type, "md");
+  assert.match(segs[3].text, /烟墨卡片/);
+  assert.equal(segs[4].type, "image");
+});
+
+test("parseMarkdownSegments keeps tables intact, deduplicates against explicit embeds, handles 4-space sublists and carousels", () => {
+  const md = [
+    "| 检查项 | 结果 | 截图 |",
+    "| :--- | :--- | :--- |",
+    "| 叠图 | PASS | [gate.png](file:///renders/gate.png) |",
+    "| 实拍 | PASS | [live.png](file:///renders/live.png) |",
+    "| 内嵌 | PASS | ![shot](./shot.png) |",
+    "",
+    "![实拍原图](/renders/live.png)",
+    "",
+    "- Parent:",
+    "    - Sub A: [a.png](sandbox:/renders/a.png)",
+    "    - Sub B: plain text",
+    "",
+    "````carousel",
+    "![Slide 1](./slide1.png)",
+    "<!-- slide -->",
+    "![Slide 2](./slide2.png)",
+    "````",
+  ].join("\n");
+
+  const segs = parseMarkdownSegments(md, "/renders/report.md");
+  const imgs = segs.filter((s) => s.type === "image");
+
+  // Table stays unbroken in segment 0 with `![shot](./shot.png)` converted to clickable `[shot](./shot.png)`
+  assert.equal(segs[0].type, "md");
+  assert.match(segs[0].text, /\| 叠图 \| PASS \| \[gate\.png\]/);
+  assert.match(segs[0].text, /\| 内嵌 \| PASS \| \[shot\]\(\.\/shot\.png\) \|/);
+
+  // `live.png` is deduplicated from table link because it is explicitly embedded right below;
+  // order: gate.png (after table), shot.png (after table), live.png (explicit embed), a.png (after Sub A), slide1, slide2
+  assert.deepEqual(
+    imgs.map((s) => s.src),
+    [
+      "file:///renders/gate.png",
+      "./shot.png",
+      "/renders/live.png",
+      "sandbox:/renders/a.png",
+      "./slide1.png",
+      "./slide2.png",
+    ],
+  );
+
+  // Post-split `Sub B` must NOT start with 4 spaces (would be a CommonMark indented code block)
+  const subBSeg = segs.find((s) => s.type === "md" && s.text.includes("Sub B"));
+  assert.ok(subBSeg);
+  assert.match(subBSeg.text, /^  - Sub B:/);
+
+  // Carousel fences stripped, `<!-- slide -->` converted to `---`
+  assert.ok(!segs.some((s) => s.type === "md" && s.text.includes("````carousel")));
+  assert.ok(segs.some((s) => s.type === "md" && s.text.trim() === "---"));
 });

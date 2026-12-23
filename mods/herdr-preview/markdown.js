@@ -4,7 +4,7 @@
 // so we split Markdown into interleaved { type: "md", text } and { type: "image", ... } segments
 // while accurately skipping fenced code blocks and inline backtick code spans.
 
-import { normalize, hasControl } from "./model.js";
+import { normalize, hasControl, isImage } from "./model.js";
 
 export const MAX_MD_IMAGES = 40;
 export const MD_IMAGE_CONCURRENCY = 4;
@@ -26,6 +26,56 @@ export function dirOf(filePath) {
   const idx = filePath.lastIndexOf("/");
   if (idx <= 0) return "/";
   return filePath.slice(0, idx);
+}
+
+// Pre-process ````carousel` blocks (outside real code fences) so images & captions inside
+// carousels render inline as normal Markdown instead of being hidden inside a code fence.
+function preprocessCarousels(markdown) {
+  const text = String(markdown ?? "");
+  if (!/carousel/i.test(text)) return text;
+  const lines = text.split("\n");
+  const fenceOpenRe = /^[ ]{0,3}(`{3,}|~{3,})([^\n]*)$/;
+  let codeFence = null;
+  let carouselFence = null;
+  let changed = false;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (codeFence) {
+      const closeRe = new RegExp(`^[ ]{0,3}${codeFence.char}{${codeFence.len},}[ \\t]*\\r?$`);
+      if (closeRe.test(line)) codeFence = null;
+      continue;
+    }
+    if (carouselFence) {
+      const closeRe = new RegExp(`^[ ]{0,3}${carouselFence.char}{${carouselFence.len},}[ \\t]*\\r?$`);
+      if (closeRe.test(line)) {
+        carouselFence = null;
+        lines[i] = "";
+        changed = true;
+        continue;
+      }
+      if (/^[ \t]*<!--[ \t]*slide[ \t]*-->[ \t]*\r?$/i.test(line)) {
+        lines[i] = "---";
+        changed = true;
+        continue;
+      }
+    }
+    const openMatch = line.match(fenceOpenRe);
+    if (openMatch) {
+      const marker = openMatch[1];
+      const info = openMatch[2] ?? "";
+      if (!carouselFence && info.trim().toLowerCase() === "carousel") {
+        carouselFence = { char: marker[0], len: marker.length };
+        lines[i] = "";
+        changed = true;
+        continue;
+      }
+      if (marker[0] === "~" || !info.includes("`")) {
+        codeFence = { char: marker[0], len: marker.length };
+      }
+    }
+  }
+  return changed ? lines.join("\n") : text;
 }
 
 // Compute safe non-code character ranges in `markdown`, skipping fenced code blocks (``` / ~~~)
@@ -51,7 +101,7 @@ export function analyzeCodeAndRefs(markdown) {
     if (fence) {
       const closeRe = new RegExp(`^[ ]{0,3}${fence.char}{${fence.len},}[ \\t]*\\r?$`);
       if (closeRe.test(line)) fence = null;
-      lineInfos.push({ start, end, fenced: true });
+      lineInfos.push({ idx: i, start, end, raw: line, fenced: true });
       continue;
     }
 
@@ -62,7 +112,7 @@ export function analyzeCodeAndRefs(markdown) {
       // Backtick fences cannot contain backticks in their info string (CommonMark spec).
       if (marker[0] === "~" || !info.includes("`")) {
         fence = { char: marker[0], len: marker.length };
-        lineInfos.push({ start, end, fenced: true });
+        lineInfos.push({ idx: i, start, end, raw: line, fenced: true });
         continue;
       }
     }
@@ -78,7 +128,7 @@ export function analyzeCodeAndRefs(markdown) {
       }
     }
 
-    lineInfos.push({ start, end, fenced: false });
+    lineInfos.push({ idx: i, start, end, raw: line, fenced: false });
   }
 
   // Merge contiguous unfenced regions, then mask out inline backtick code spans inside each region.
@@ -122,7 +172,7 @@ export function analyzeCodeAndRefs(markdown) {
           q++;
         }
         if (closeAt > 0) {
-          if (p > segStart) safeRanges.push({ start: segStart, end: p });
+          if (p > segStart) safeRanges.push({ start: segStart, end: p, regionEnd: region.end });
           p = closeAt;
           segStart = p;
           continue;
@@ -132,10 +182,10 @@ export function analyzeCodeAndRefs(markdown) {
       }
       p++;
     }
-    if (segStart <= region.end) safeRanges.push({ start: segStart, end: region.end });
+    if (segStart <= region.end) safeRanges.push({ start: segStart, end: region.end, regionEnd: region.end });
   }
 
-  return { refs, refBlock: refLines.join("\n"), safeRanges };
+  return { refs, refBlock: refLines.join("\n"), safeRanges, lineInfos };
 }
 
 // Parse `[text]` starting at `at` (where `s[at] === "["`), supporting nested brackets and escapes.
@@ -320,16 +370,214 @@ function parseHtmlImgAt(s, at, limit) {
   return null;
 }
 
-// Splits a Markdown document into ordered `{ type: "md", text }` and `{ type: "image", src, alt, title?, href? }` segments.
-export function parseMarkdownSegments(markdown) {
-  const text = String(markdown ?? "");
-  if (!text) return [];
-  const { refs, refBlock, safeRanges } = analyzeCodeAndRefs(text);
+export function isImageLinkTarget(rawTarget) {
+  if (typeof rawTarget !== "string") return false;
+  const raw = rawTarget.trim();
+  if (!raw || hasControl(raw)) return false;
+  if (/^data:image\/[a-z0-9.+-]+(?:;base64)?,/i.test(raw)) return true;
+
+  let clean = raw;
+  if (/^https?:\/\//i.test(raw)) {
+    try {
+      clean = new URL(raw).pathname;
+    } catch {
+      return false;
+    }
+  } else if (/^file:\/\//i.test(raw)) {
+    try {
+      clean = new URL(raw).pathname;
+    } catch {
+      return false;
+    }
+  } else if (/^sandbox:/i.test(raw)) {
+    const sm = /^sandbox:(\/(?!\/)[^?#]*)/i.exec(raw);
+    if (!sm) return false;
+    clean = sm[1];
+  } else {
+    const hashIdx = clean.indexOf("#");
+    if (hashIdx >= 0) clean = clean.slice(0, hashIdx);
+    const qIdx = clean.indexOf("?");
+    if (qIdx >= 0) clean = clean.slice(0, qIdx);
+  }
+
+  clean = safeDecode(clean);
+  if (!clean || hasControl(clean) || /[*?{}]/.test(clean)) return false;
+  return isImage(clean);
+}
+
+function imageDedupKey(rawTarget, mdFilePath = "/") {
+  const resolved = resolveMarkdownTarget(rawTarget, mdFilePath || "/");
+  if (resolved?.kind === "file") return `file:${resolved.path}`;
+  if (resolved?.kind === "http") return `http:${resolved.url}`;
+  if (resolved?.kind === "data") return `data:${resolved.payload.slice(0, 64)}`;
+  return String(rawTarget ?? "").trim();
+}
+
+function cleanLinkAlt(rawLabel) {
+  return String(rawLabel ?? "")
+    .replace(/\\([\[\]()!])/g, "$1")
+    .trim()
+    .replace(/^`+|`+$/g, "")
+    .trim();
+}
+
+function baseNameOf(rawTarget) {
+  const s = String(rawTarget ?? "").split(/[?#]/)[0];
+  return s.split("/").filter(Boolean).pop() || "image";
+}
+
+function parseMarkdownLinkAt(s, at, limit, refs) {
+  if (s[at] !== "[" || s[at + 1] === "^") return null;
+  const labelPart = parseBracketed(s, at, limit);
+  if (!labelPart) return null;
+  const afterLabel = labelPart.next;
+  if (afterLabel < limit && s[afterLabel] === ":") return null; // `[ref]: url` definition
+
+  const alt = cleanLinkAlt(labelPart.content);
+
+  // 1. Inline link: `[label](target "title")`
+  if (afterLabel < limit && s[afterLabel] === "(") {
+    const dest = parseParenDest(s, afterLabel, limit);
+    if (dest && isImageLinkTarget(dest.target)) {
+      return { src: dest.target, alt, ...(dest.title ? { title: dest.title } : {}), next: dest.next };
+    }
+    return null;
+  }
+
+  // 2. Reference link: `[label][ref]` or `[label][]`
+  if (afterLabel < limit && s[afterLabel] === "[") {
+    const refPart = parseBracketed(s, afterLabel, limit);
+    if (refPart) {
+      const key = normalizeRefKey(refPart.content || labelPart.content);
+      const hit = refs.get(key);
+      if (hit && isImageLinkTarget(hit.target)) {
+        return {
+          src: hit.target,
+          alt,
+          ...(hit.title ? { title: hit.title } : {}),
+          next: refPart.next,
+        };
+      }
+    }
+    return null;
+  }
+
+  // 3. Shortcut reference link: `[ref]`
+  const shortKey = normalizeRefKey(labelPart.content);
+  if (shortKey && refs.has(shortKey)) {
+    const hit = refs.get(shortKey);
+    if (isImageLinkTarget(hit.target)) {
+      return {
+        src: hit.target,
+        alt,
+        ...(hit.title ? { title: hit.title } : {}),
+        next: afterLabel,
+      };
+    }
+  }
+  return null;
+}
+
+function parseHtmlImageLinkAt(s, at, limit) {
+  const sub = s.slice(at, Math.min(limit, at + 2048));
+  const aMatch = sub.match(/^<a\b([^>]*)>([\s\S]*?)<\/a>/i);
+  if (!aMatch) return null;
+  if (/<img\b/i.test(aMatch[2])) return null;
+  const href = getHtmlAttr(`<a ${aMatch[1]}>`, "href");
+  if (!href || !isImageLinkTarget(href)) return null;
+  const alt = decodeHtmlEntities(aMatch[2].replace(/<[^>]*>/g, "")).trim();
+  const title = getHtmlAttr(`<a ${aMatch[1]}>`, "title");
+  return {
+    src: href.trim(),
+    alt,
+    ...(title ? { title } : {}),
+    next: at + aMatch[0].length,
+  };
+}
+
+const TABLE_DELIM_RE = /^[ \t]*\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)+\|?[ \t]*\r?$/;
+const HEADING_RE = /^[ ]{0,3}#{1,6}[ \t]/;
+const HR_RE = /^[ ]{0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*\r?$/;
+const LIST_ITEM_RE = /^[ \t]*(?:[-*+]|\d+[.)])[ \t]+/;
+
+function buildTableEndMap(lineInfos) {
+  const tableEndByLine = new Map();
+  const isTableRow = (info) => info && !info.fenced && info.raw.trim() !== "" && info.raw.includes("|");
+
+  for (let i = 0; i < lineInfos.length; i++) {
+    if (tableEndByLine.has(i)) continue;
+    const info = lineInfos[i];
+    if (info.fenced || !TABLE_DELIM_RE.test(info.raw)) continue;
+    let top = i;
+    if (top > 0 && isTableRow(lineInfos[top - 1])) top--;
+    let bot = i;
+    while (bot + 1 < lineInfos.length && isTableRow(lineInfos[bot + 1])) bot++;
+    const endOffset = lineInfos[bot].end;
+    for (let k = top; k <= bot; k++) tableEndByLine.set(k, endOffset);
+  }
+  return tableEndByLine;
+}
+
+function lineIndexAt(lineInfos, offset) {
+  let lo = 0;
+  let hi = lineInfos.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const info = lineInfos[mid];
+    if (offset < info.start) hi = mid - 1;
+    else if (offset > info.end) lo = mid + 1;
+    else return mid;
+  }
+  return Math.max(0, Math.min(lineInfos.length - 1, lo));
+}
+
+function blockEndOffset(lineInfos, tableEndByLine, lineIdx) {
+  if (tableEndByLine.has(lineIdx)) return tableEndByLine.get(lineIdx);
+  const startQuote = (lineInfos[lineIdx].raw.match(/^[ \t]*(>+)/)?.[1] ?? "").length;
+  let cur = lineIdx;
+  while (cur + 1 < lineInfos.length) {
+    const next = lineInfos[cur + 1];
+    if (next.fenced || tableEndByLine.has(cur + 1)) break;
+    const raw = next.raw;
+    if (raw.trim() === "") break;
+    const nextQuote = (raw.match(/^[ \t]*(>+)/)?.[1] ?? "").length;
+    if (nextQuote !== startQuote) break;
+    const stripped = startQuote ? raw.replace(/^[ \t]*(?:>[ \t]?)+/, "") : raw;
+    if (HEADING_RE.test(stripped) || HR_RE.test(stripped) || LIST_ITEM_RE.test(stripped)) break;
+    cur++;
+  }
+  return lineInfos[cur].end;
+}
+
+function sanitizeSplitMdChunk(chunk) {
+  const trimmed = chunk.replace(/^(?:[ \t]*\r?\n)+/, "");
+  const firstLine = trimmed.split("\n", 1)[0] ?? "";
+  const m = firstLine.match(/^([ ]{4,})(?:[-*+]|\d+[.)])[ \t]/);
+  if (!m) return trimmed;
+  const dedent = m[1].length - 2;
+  const lines = trimmed.split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i].trim() === "") continue;
+    const lead = lines[i].match(/^ */)[0].length;
+    if (lead < 4) break;
+    lines[i] = lines[i].slice(Math.min(lead, dedent));
+  }
+  return lines.join("\n");
+}
+
+// Splits a Markdown document into ordered `{ type: "md", text }` and `{ type: "image", src, alt, title?, href?, fromLink? }` segments.
+export function parseMarkdownSegments(markdown, mdFilePath = "/") {
+  const rawText = String(markdown ?? "");
+  if (!rawText) return [];
+  const text = preprocessCarousels(rawText);
+  const { refs, refBlock, safeRanges, lineInfos } = analyzeCodeAndRefs(text);
   const matches = [];
+  let maxEnd = 0;
 
   for (const range of safeRanges) {
-    let i = range.start;
+    let i = Math.max(range.start, maxEnd);
     const limit = range.end;
+    const regionLimit = range.regionEnd;
     while (i < limit) {
       if (text[i] === "\\" && i + 1 < limit) {
         i += 2;
@@ -338,19 +586,19 @@ export function parseMarkdownSegments(markdown) {
 
       // Linked Markdown image: `[![alt](img)](href)` or `[![alt][ref]][linkRef]`
       if (text[i] === "[" && text[i + 1] === "!" && text[i + 2] === "[") {
-        let j = i + 1;
-        const inner = parseBangImage(text, j, limit, refs);
+        const inner = parseBangImage(text, i + 1, regionLimit, refs);
         if (inner) {
           let k = inner.next;
-          while (k < limit && (text[k] === " " || text[k] === "\t")) k++;
-          if (k < limit && text[k] === "]") {
+          while (k < regionLimit && (text[k] === " " || text[k] === "\t")) k++;
+          if (k < regionLimit && text[k] === "]") {
             const afterBracket = k + 1;
-            if (afterBracket < limit && text[afterBracket] === "(") {
-              const linkDest = parseParenDest(text, afterBracket, limit);
+            if (afterBracket < regionLimit && text[afterBracket] === "(") {
+              const linkDest = parseParenDest(text, afterBracket, regionLimit);
               if (linkDest) {
                 matches.push({
                   start: i,
                   end: linkDest.next,
+                  kind: "embed",
                   seg: {
                     type: "image",
                     src: inner.src,
@@ -359,17 +607,19 @@ export function parseMarkdownSegments(markdown) {
                     href: linkDest.target,
                   },
                 });
+                maxEnd = Math.max(maxEnd, linkDest.next);
                 i = linkDest.next;
                 continue;
               }
-            } else if (afterBracket < limit && text[afterBracket] === "[") {
-              const linkRef = parseBracketed(text, afterBracket, limit);
+            } else if (afterBracket < regionLimit && text[afterBracket] === "[") {
+              const linkRef = parseBracketed(text, afterBracket, regionLimit);
               if (linkRef) {
                 const hit = refs.get(normalizeRefKey(linkRef.content));
                 if (hit) {
                   matches.push({
                     start: i,
                     end: linkRef.next,
+                    kind: "embed",
                     seg: {
                       type: "image",
                       src: inner.src,
@@ -378,6 +628,7 @@ export function parseMarkdownSegments(markdown) {
                       href: hit.target,
                     },
                   });
+                  maxEnd = Math.max(maxEnd, linkRef.next);
                   i = linkRef.next;
                   continue;
                 }
@@ -389,11 +640,12 @@ export function parseMarkdownSegments(markdown) {
 
       // Direct Markdown image: `![alt](target)` / `![alt][ref]`
       if (text[i] === "!" && text[i + 1] === "[") {
-        const hit = parseBangImage(text, i, limit, refs);
+        const hit = parseBangImage(text, i, regionLimit, refs);
         if (hit) {
           matches.push({
             start: i,
             end: hit.next,
+            kind: "embed",
             seg: {
               type: "image",
               src: hit.src,
@@ -401,18 +653,20 @@ export function parseMarkdownSegments(markdown) {
               ...(hit.title ? { title: hit.title } : {}),
             },
           });
+          maxEnd = Math.max(maxEnd, hit.next);
           i = hit.next;
           continue;
         }
       }
 
       // HTML `<img ...>` or `<a href="..."><img ...></a>`
-      if (text[i] === "<" && /^<(?:img|a)\b/i.test(text.slice(i, Math.min(limit, i + 8)))) {
-        const htmlHit = parseHtmlImgAt(text, i, limit);
+      if (text[i] === "<" && /^<(?:img|a)\b/i.test(text.slice(i, Math.min(regionLimit, i + 8)))) {
+        const htmlHit = parseHtmlImgAt(text, i, regionLimit);
         if (htmlHit) {
           matches.push({
             start: i,
             end: htmlHit.next,
+            kind: "embed",
             seg: {
               type: "image",
               src: htmlHit.src,
@@ -421,7 +675,70 @@ export function parseMarkdownSegments(markdown) {
               ...(htmlHit.href ? { href: htmlHit.href } : {}),
             },
           });
+          maxEnd = Math.max(maxEnd, htmlHit.next);
           i = htmlHit.next;
+          continue;
+        }
+        const aHit = parseHtmlImageLinkAt(text, i, regionLimit);
+        if (aHit) {
+          matches.push({
+            start: i,
+            end: aHit.next,
+            kind: "link",
+            seg: {
+              type: "image",
+              src: aHit.src,
+              alt: aHit.alt,
+              ...(aHit.title ? { title: aHit.title } : {}),
+              fromLink: true,
+            },
+          });
+          maxEnd = Math.max(maxEnd, aHit.next);
+          i = aHit.next;
+          continue;
+        }
+      }
+
+      // Angle-bracket autolink pointing to an image: `<file:///.../a.png>`, `<https://.../a.png>`, `<sandbox:/.../a.png>`
+      if (text[i] === "<") {
+        const autoMatch = text.slice(i, Math.min(regionLimit, i + 2048)).match(/^<((?:file|https?|sandbox):[^<>\s]+)>/i);
+        if (autoMatch && isImageLinkTarget(autoMatch[1])) {
+          const endAt = i + autoMatch[0].length;
+          matches.push({
+            start: i,
+            end: endAt,
+            kind: "link",
+            seg: {
+              type: "image",
+              src: autoMatch[1],
+              alt: baseNameOf(autoMatch[1]),
+              fromLink: true,
+            },
+          });
+          maxEnd = Math.max(maxEnd, endAt);
+          i = endAt;
+          continue;
+        }
+      }
+
+      // Regular Markdown link pointing to an image: `[label](file:///.../a.png)` / `[label][ref]`
+      if (text[i] === "[" && text[i + 1] !== "^") {
+        const linkHit = parseMarkdownLinkAt(text, i, regionLimit, refs);
+        if (linkHit) {
+          matches.push({
+            start: i,
+            end: linkHit.next,
+            kind: "link",
+            seg: {
+              type: "image",
+              src: linkHit.src,
+              alt: linkHit.alt,
+              ...(linkHit.title ? { title: linkHit.title } : {}),
+              fromLink: true,
+            },
+          });
+          maxEnd = Math.max(maxEnd, linkHit.next);
+          i = linkHit.next;
           continue;
         }
       }
@@ -434,25 +751,107 @@ export function parseMarkdownSegments(markdown) {
     return text.trim() ? [{ type: "md", text }] : [];
   }
 
+  // Deduplicate auto-previewed links against explicit `![...]` / `<img>` embeds in the same document.
+  const embedKeys = new Set();
+  for (const m of matches) {
+    if (m.kind === "embed") embedKeys.add(imageDedupKey(m.seg.src, mdFilePath));
+  }
+  const kept = matches.filter((m) => m.kind === "embed" || !embedKeys.has(imageDedupKey(m.seg.src, mdFilePath)));
+  if (!kept.length) {
+    return text.trim() ? [{ type: "md", text }] : [];
+  }
+
+  const tableEndByLine = buildTableEndMap(lineInfos);
+  const byLine = new Map();
+  for (const m of kept) {
+    const li = lineIndexAt(lineInfos, m.start);
+    m.lineIdx = li;
+    if (!byLine.has(li)) byLine.set(li, []);
+    byLine.get(li).push(m);
+  }
+
+  // A line is standalone if it is NOT part of a table and removing all matches on that line leaves only whitespace.
+  const standaloneLines = new Set();
+  for (const [li, list] of byLine.entries()) {
+    if (tableEndByLine.has(li)) continue;
+    const info = lineInfos[li];
+    if (list.some((m) => m.end > info.end)) continue;
+    let rem = "";
+    let pos = info.start;
+    for (const m of list) {
+      rem += text.slice(pos, m.start);
+      pos = m.end;
+    }
+    rem += text.slice(pos, info.end);
+    if (rem.trim() === "") standaloneLines.add(li);
+  }
+
+  // Build text edits and ordered split/insertion points.
+  const edits = [];
+  const splits = new Map(); // offset -> seg[]
+  const blockLinkSeen = new Map(); // insertAt -> Set<dedupKey>
+  const addSplit = (offset, seg) => {
+    if (!splits.has(offset)) splits.set(offset, []);
+    splits.get(offset).push(seg);
+  };
+
+  for (const m of kept) {
+    if (standaloneLines.has(m.lineIdx)) {
+      edits.push({ start: m.start, end: m.end, replacement: "" });
+      addSplit(m.end, m.seg);
+    } else {
+      const insertAt = blockEndOffset(lineInfos, tableEndByLine, m.lineIdx);
+      if (m.kind === "link") {
+        const key = imageDedupKey(m.seg.src, mdFilePath);
+        if (!blockLinkSeen.has(insertAt)) blockLinkSeen.set(insertAt, new Set());
+        if (blockLinkSeen.get(insertAt).has(key)) continue;
+        blockLinkSeen.get(insertAt).add(key);
+        addSplit(insertAt, m.seg);
+      } else {
+        const label = m.seg.alt || baseNameOf(m.seg.src);
+        edits.push({ start: m.start, end: m.end, replacement: `[${label}](${m.seg.src})` });
+        addSplit(insertAt, m.seg);
+      }
+    }
+  }
+
+  edits.sort((a, b) => a.start - b.start);
+  const splitOffsets = [...splits.keys()].sort((a, b) => a - b);
+
+  const renderSlice = (from, to) => {
+    let chunk = "";
+    let pos = from;
+    for (const e of edits) {
+      if (e.end <= from) continue;
+      if (e.start >= to) break;
+      if (e.start > pos) chunk += text.slice(pos, e.start);
+      chunk += e.replacement;
+      pos = Math.min(to, e.end);
+    }
+    if (pos < to) chunk += text.slice(pos, to);
+    return chunk;
+  };
+
   const out = [];
   let cursor = 0;
-  const pushMd = (chunk) => {
-    if (!chunk || !chunk.trim()) return;
+  const pushMd = (rawChunk, afterImage) => {
+    if (!rawChunk || !rawChunk.trim()) return;
+    let body = afterImage ? sanitizeSplitMdChunk(rawChunk) : rawChunk;
+    if (!body.trim()) return;
     // Ensure reference links `[label][ref]` inside split segments keep resolving even if `[ref]: url`
     // was defined in a later segment at the bottom of the file.
-    let body = chunk;
-    if (refBlock && /\[[^\[\]\n]+\]/.test(chunk) && !chunk.includes(refBlock)) {
-      body = `${chunk}\n\n${refBlock}`;
+    if (refBlock && /\[[^\[\]\n]+\]/.test(body) && !body.includes(refBlock)) {
+      body = `${body}\n\n${refBlock}`;
     }
     out.push({ type: "md", text: body });
   };
 
-  for (const m of matches) {
-    if (m.start > cursor) pushMd(text.slice(cursor, m.start));
-    out.push(m.seg);
-    cursor = m.end;
+  for (const offset of splitOffsets) {
+    if (offset > cursor) pushMd(renderSlice(cursor, offset), out.length > 0);
+    for (const seg of splits.get(offset)) out.push(seg);
+    cursor = offset;
   }
-  if (cursor < text.length) pushMd(text.slice(cursor));
+  if (cursor < text.length) pushMd(renderSlice(cursor, text.length), out.length > 0);
   return out;
 }
 
@@ -517,6 +916,20 @@ export function resolveMarkdownTarget(rawTarget, mdFilePath, { preserveCoords = 
     } catch {
       return null;
     }
+  }
+
+  if (/^sandbox:/i.test(raw)) {
+    const uri = /^sandbox:(\/(?!\/)[^?#]+)(?:\?[^#]*)?(?:#(.*))?$/i.exec(raw);
+    if (!uri) return null;
+    let decoded;
+    try {
+      decoded = decodeURIComponent(uri[1]);
+    } catch {
+      return null;
+    }
+    if (!decoded.startsWith("/") || decoded.startsWith("//") || hasControl(decoded)) return null;
+    const hashLine = preserveCoords && uri[2] ? parseHashLine(`#${uri[2]}`) : null;
+    return { kind: "file", path: normalize(decoded), ...(hashLine ? { line: hashLine } : {}) };
   }
 
   if (/^[a-z][a-z0-9+.-]*:/i.test(raw)) {

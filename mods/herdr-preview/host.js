@@ -1367,7 +1367,7 @@ async function fetchImageAsset(resolved, machine, timeoutMs) {
 }
 
 async function prepareMarkdownSegments(text, machine, mdPath, loadId) {
-  const segments = parseMarkdownSegments(text);
+  const segments = parseMarkdownSegments(text, mdPath);
   const imageSegs = segments.filter((s) => s.type === "image");
   if (!imageSegs.length) return { segments, docImages: [], totalImages: 0 };
 
@@ -1429,15 +1429,29 @@ async function prepareMarkdownSegments(text, machine, mdPath, loadId) {
   });
 
   const docImages = [];
-  const hydrated = segments.map((seg) => {
-    if (seg.type !== "image") return seg;
+  const hydrated = [];
+  let totalImages = 0;
+  for (const seg of segments) {
+    if (seg.type !== "image") {
+      hydrated.push(seg);
+      continue;
+    }
     if (!seen.has(seg.src)) {
-      return { ...seg, error: `Image limit (${MAX_MD_IMAGES}) exceeded` };
+      if (!seg.fromLink) {
+        totalImages++;
+        hydrated.push({ ...seg, error: `Image limit (${MAX_MD_IMAGES}) exceeded` });
+      }
+      continue;
     }
     const res = results.get(seg.src);
     if (!res || res.error || !res.rel) {
-      return { ...seg, error: res?.error || "Image unavailable" };
+      if (!seg.fromLink) {
+        totalImages++;
+        hydrated.push({ ...seg, error: res?.error || "Image unavailable" });
+      }
+      continue;
     }
+    totalImages++;
     const idx = docImages.length;
     docImages.push({
       file: res.rel,
@@ -1448,17 +1462,17 @@ async function prepareMarkdownSegments(text, machine, mdPath, loadId) {
       w: res.size?.w ?? null,
       h: res.size?.h ?? null,
     });
-    return {
+    hydrated.push({
       ...seg,
       rel: res.rel,
       local: res.local,
       w: res.size?.w ?? null,
       h: res.size?.h ?? null,
       docImageIndex: idx,
-    };
-  });
+    });
+  }
 
-  return { segments: hydrated, docImages, totalImages: imageSegs.length };
+  return { segments: hydrated, docImages, totalImages };
 }
 
 // ---------------------------------------------------------------------------
