@@ -27,10 +27,10 @@
       "words": "ssh tunnel localhost forward remote-open"
     },
     {
-      "title": "Files & images in this terminal",
+      "title": "Files, images & videos in this terminal",
       "group": "Herdr Preview",
       "command": "herdr-preview.gallery",
-      "words": "gallery pictures screenshots markdown html files images preview"
+      "words": "gallery pictures screenshots videos markdown html files images preview"
     },
     {
       "title": "Codex links in this terminal",

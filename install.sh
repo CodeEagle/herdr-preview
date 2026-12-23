@@ -39,13 +39,12 @@ cp "$SRC_MOD/tests/"*.test.mjs "$DST_MOD/tests/"
 
 if [[ "$(uname -s)" == "Darwin" ]] && command -v swiftc >/dev/null 2>&1; then
   echo "Compiling native WebKit helper (html-render & HerdrPreview.app)..."
+  pkill -f "data/herdr-preview/bin/.*html-render" 2>/dev/null || true
+  rm -f "$DATA_DIR/html-window.ctrl" "$DATA_DIR/html-window.pid"
   swiftc -O "$DST_MOD/html-render.swift" -o "$DATA_DIR/bin/html-render.tmp"
   mv -f "$DATA_DIR/bin/html-render.tmp" "$DATA_DIR/bin/html-render"
   APP_DIR="$DATA_DIR/bin/HerdrPreview.app/Contents"
   mkdir -p "$APP_DIR/MacOS"
-  rm -f "$APP_DIR/MacOS/html-render"
-  cp "$DATA_DIR/bin/html-render" "$APP_DIR/MacOS/html-render"
-  /usr/bin/codesign --force --sign - "$DATA_DIR/bin/HerdrPreview.app" >/dev/null 2>&1 || true
   cat > "$APP_DIR/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -55,13 +54,14 @@ if [[ "$(uname -s)" == "Darwin" ]] && command -v swiftc >/dev/null 2>&1; then
   <key>CFBundleIdentifier</key><string>dev.herdr.preview</string>
   <key>CFBundleName</key><string>Herdr Preview</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>1.0</string>
+  <key>CFBundleShortVersionString</key><string>1.1.0</string>
   <key>NSHighResolutionCapable</key><true/>
 </dict>
 </plist>
 PLIST
-  pkill -f "data/herdr-preview/bin/.*html-render" 2>/dev/null || true
-  rm -f "$DATA_DIR/html-window.ctrl" "$DATA_DIR/html-window.pid"
+  rm -f "$APP_DIR/MacOS/html-render"
+  cp "$DATA_DIR/bin/html-render" "$APP_DIR/MacOS/html-render"
+  /usr/bin/codesign --force --sign - "$DATA_DIR/bin/HerdrPreview.app" >/dev/null 2>&1 || true
 else
   echo "Skipping native html-render compilation (macOS swiftc not found; Reader/Source fallback will be used)."
 fi
