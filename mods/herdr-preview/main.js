@@ -175,6 +175,7 @@ export default class HerdrPreview extends View {
 
     if (this.role === "viewer" || this.role === "markdown" || this.role === "html" || this.role === "code") {
       const p = props() ?? {};
+      this.closed = false;
       this.fit = true;
       this.zoom = null;
       this.lastFile = p.file ?? null;
@@ -183,11 +184,16 @@ export default class HerdrPreview extends View {
       this.note = null;
       this.sourceEditor = null;
       this.codeEditor = null;
+      this.mdOverride = null;
+      this.reloadingMd = false;
+      this.mdWatchToken = 0;
+      this.lastMdOpenedAt = p.openedAt ?? null;
 
       if (this.role === "viewer") {
         S.shown = { machine: p.machine ?? null, path: p.path ?? null };
       } else if (this.role === "markdown") {
         this.mode = "preview";
+        if (!checking()) this.scheduleMdMissingImageWatch(cx);
       } else if (this.role === "html") {
         this.mode = p.initialMode ?? (p.snapshot ? "preview" : "reader");
       } else if (this.role === "code") {
@@ -278,6 +284,8 @@ export default class HerdrPreview extends View {
   }
 
   close() {
+    this.closed = true;
+    this.mdWatchToken = (this.mdWatchToken ?? 0) + 1;
     if (this.role === "files") this.files?.close();
     if (this.role === "gallery") this.gen++;
     this.sourceEditor?.release();
@@ -919,11 +927,11 @@ export default class HerdrPreview extends View {
   // -------------------------------------------------------------------------
   // Floating Viewers (Image, Markdown, HTML, Code)
 
-  flash(note, cx) {
+  flash(note, cx, durationMs = 2500) {
     this.note = note;
     cx.notify();
     cx.spawn(async (cx) => {
-      await cx.sleep(2500);
+      await cx.sleep(durationMs);
       if (this.note === note) {
         this.note = null;
         cx.notify();
@@ -931,9 +939,80 @@ export default class HerdrPreview extends View {
     });
   }
 
+  activeViewerProps() {
+    const raw = props() ?? {};
+    if (this.role === "markdown" && this.mdOverride) {
+      return { ...raw, ...this.mdOverride };
+    }
+    return raw;
+  }
+
+  hasMissingMdImages(p = this.activeViewerProps()) {
+    return Array.isArray(p.segments) && p.segments.some((s) => s.type === "image" && !s.rel);
+  }
+
+  async reloadMarkdown(cx, { silent = false } = {}) {
+    if (this.role !== "markdown" || this.reloadingMd || this.closed) return false;
+    const p = this.activeViewerProps();
+    if (!p.path) return false;
+    const prevText = p.text ?? "";
+    const prevLoaded = Array.isArray(p.docImages) ? p.docImages.length : 0;
+    this.reloadingMd = true;
+    if (!silent) {
+      this.note = "Reloading…";
+      cx.notify();
+    }
+    try {
+      const fresh = await host.loadMarkdownViewProps(p.machine ?? null, p.path, null);
+      if (this.closed || fresh.tooLarge) return false;
+      const changed = prevLoaded !== fresh.docImages.length || prevText !== fresh.text;
+      this.mdOverride = {
+        text: fresh.text,
+        segments: fresh.segments,
+        docImages: fresh.docImages,
+        totalImages: fresh.totalImages,
+        local: fresh.local,
+      };
+      if (this.sourceEditor && prevText !== fresh.text) {
+        this.sourceEditor.release();
+        this.sourceEditor = createEditorState("markdown", fresh.text ?? "", null, null, { wrap: true });
+      }
+      if (!silent) {
+        const n = fresh.docImages.length;
+        this.flash(n ? `Reloaded (${n} image${n === 1 ? "" : "s"})` : "Reloaded", cx);
+      } else if (changed) {
+        this.note = null;
+        cx.notify();
+      }
+      return changed;
+    } catch (e) {
+      if (!silent) this.flash(host.message(e), cx, 3500);
+      return false;
+    } finally {
+      this.reloadingMd = false;
+      if (!silent && this.note === "Reloading…") {
+        this.note = null;
+        cx.notify();
+      }
+    }
+  }
+
+  scheduleMdMissingImageWatch(cx) {
+    if (this.role !== "markdown" || this.closed || !this.hasMissingMdImages()) return;
+    const token = ++this.mdWatchToken;
+    const delays = [3000, 4000, 6000, 8000, 10000, 12000, 15000, 20000];
+    cx.spawn(async (cx) => {
+      for (const delay of delays) {
+        await cx.sleep(delay);
+        if (this.closed || token !== this.mdWatchToken || !this.hasMissingMdImages()) break;
+        await this.reloadMarkdown(cx, { silent: true });
+      }
+    });
+  }
+
   ensureSourceEditor(lang) {
     if (!this.sourceEditor) {
-      const p = props() ?? {};
+      const p = this.activeViewerProps();
       this.sourceEditor = createEditorState(lang, p.text ?? "", null, null, { wrap: lang === "markdown" });
     }
     return this.sourceEditor;
@@ -941,13 +1020,27 @@ export default class HerdrPreview extends View {
 
   openRelativeOrWebLink(url, cx) {
     if (!url || typeof url !== "string") return;
-    const p = props() ?? {};
+    const p = this.activeViewerProps();
+    const fromFloatingOverlay = this.role === "markdown" || this.role === "html" || this.role === "code" || this.role === "viewer";
+
     if (/^https?:\/\//i.test(url)) {
       const lb = m.loopbackTarget(url);
       if (lb && (p.machine || !lb.auth)) {
+        const opening = `Opening ${url}…`;
+        this.note = opening;
+        cx.notify();
         cx.spawn(async (cx) => {
           const loadId = host.beginLoad({ name: "link", stage: m.initialStage({ kind: "web", machine: p.machine ?? null, url }), machine: p.machine ?? null });
-          await host.openWeb(p.machine ?? null, url, cx, loadId).catch((e) => fail("Couldn't open link", e));
+          try {
+            await host.openWeb(p.machine ?? null, url, cx, loadId, { forceWindow: fromFloatingOverlay });
+            if (this.note === opening) {
+              this.note = null;
+              cx.notify();
+            }
+          } catch (e) {
+            this.flash(host.message(e), cx, 4000);
+            fail("Couldn't open link", e);
+          }
         });
       } else {
         cx.open_url(url);
@@ -962,6 +1055,10 @@ export default class HerdrPreview extends View {
       return;
     }
     if (resolved.kind === "file") {
+      const base = m.baseName(resolved.path);
+      const opening = `Opening ${base}…`;
+      this.note = opening;
+      cx.notify();
       cx.spawn(async (cx) => {
         try {
           await host.openTarget(
@@ -973,11 +1070,18 @@ export default class HerdrPreview extends View {
               column: resolved.column,
               terminal: p.terminal ?? null,
               cwd: p.cwd ?? null,
+              ...(fromFloatingOverlay ? { forceWindow: true } : {}),
             },
             cx,
           );
+          if (this.note === opening) {
+            this.note = null;
+            cx.notify();
+          }
         } catch (e) {
-          fail(`Couldn't open ${m.baseName(resolved.path)}`, e);
+          const msg = e?.code === "ENOENT" ? `Not created yet: ${base}` : host.message(e);
+          this.flash(msg, cx, 4000);
+          fail(`Couldn't open ${base}`, e);
         }
       });
     }
@@ -1013,7 +1117,7 @@ export default class HerdrPreview extends View {
   }
 
   viewerActs() {
-    const p = props() ?? {};
+    const p = this.activeViewerProps();
     return {
       size: (size, cx) => {
         if (!this.body || this.body.width !== size.width || this.body.height !== size.height) {
@@ -1227,12 +1331,23 @@ export default class HerdrPreview extends View {
         const cwd = cwdOf(terminals().find((t) => t.address === p.terminal)) ?? p.cwd ?? null;
         host.openGallery(p.terminal, cwd, p.directory);
       },
+      reload: (cx) => {
+        if (this.role === "markdown") cx.spawn((cx) => this.reloadMarkdown(cx));
+      },
       link: (url, cx) => this.openRelativeOrWebLink(url, cx),
       close: () => this.dismissOverlay(),
       key: (e, cx) => {
         if (isCloseKeyEvent(e)) {
           cx.stop_propagation();
           this.dismissOverlay();
+        } else if (
+          this.role === "markdown" &&
+          (e.keystroke === "cmd-r" ||
+            e.keystroke === "ctrl-r" ||
+            (this.mode === "preview" && e.key === "r" && !e.modifiers?.shift && !e.modifiers?.alt && !e.modifiers?.platform && !e.modifiers?.control))
+        ) {
+          cx.stop_propagation();
+          cx.spawn((cx) => this.reloadMarkdown(cx));
         } else if (this.role === "viewer" && (e.key === "left" || e.key === "right")) {
           this.viewerActs().step(e.key === "left" ? -1 : 1, cx);
         } else if (this.role === "viewer" && (e.key === "=" || e.key === "+" || e.keystroke === "cmd-=" || e.keystroke === "cmd-+")) {
@@ -1318,9 +1433,18 @@ export default class HerdrPreview extends View {
     }
 
     if (this.role === "markdown") {
+      const rawProps = props() ?? {};
+      if ((rawProps.openedAt ?? null) !== this.lastMdOpenedAt) {
+        this.lastMdOpenedAt = rawProps.openedAt ?? null;
+        this.mdOverride = null;
+        this.sourceEditor?.release();
+        this.sourceEditor = null;
+        if (!checking()) this.scheduleMdMissingImageWatch(cx);
+      }
       return views.markdownViewer({
-        props: props() ?? {},
+        props: this.activeViewerProps(),
         mode: this.mode,
+        reloading: Boolean(this.reloadingMd),
         sourceEditor: this.sourceEditor,
         fontFamily,
         fontSize,

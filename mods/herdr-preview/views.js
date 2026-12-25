@@ -362,7 +362,10 @@ export function viewer(ui) {
 
 function renderImageSegmentCard(t, prefix, seg, i, availW, act, cardW = null) {
   if (!seg.rel) {
-    return h_flex()
+    const canRetry = typeof act.reload === "function";
+    const errText = seg.error ? `${seg.error} · ${seg.src}` : seg.src;
+    const tip = `${seg.error || "Image unavailable"}\n${seg.src}${canRetry ? "\nClick to retry (⌘R)" : ""}`;
+    const card = h_flex()
       .id(`${prefix}-img-err-${i}`)
       .when(!cardW, (el) => el.w_full())
       .when(Boolean(cardW), (el) => el.w(cardW).flex_none())
@@ -374,6 +377,16 @@ function renderImageSegmentCard(t, prefix, seg, i, availW, act, cardW = null) {
       .border_1()
       .border_color(t.border)
       .items_center()
+      .when(canRetry, (el) =>
+        el
+          .cursor_pointer()
+          .hover((s) => s.border_color(t.accent))
+          .tooltip(tip)
+          .on_click((_e, cx) => {
+            cx.stop_propagation();
+            act.reload(cx);
+          }),
+      )
       .child(svg(icon("image")).size(15).flex_none().text_color(t.blocked))
       .child(
         v_flex()
@@ -393,10 +406,29 @@ function renderImageSegmentCard(t, prefix, seg, i, availW, act, cardW = null) {
               .text_size(11)
               .text_color(t.dim)
               .truncate()
-              .tooltip(`${seg.src}${seg.error ? `\n${seg.error}` : ""}`)
-              .child(`${seg.src}${seg.error ? ` · ${seg.error}` : ""}`),
+              .tooltip(tip)
+              .child(errText),
           ),
+      )
+      .when(canRetry, (el) =>
+        el.child(
+          h_flex()
+            .flex_none()
+            .px(7)
+            .h(22)
+            .gap(4)
+            .rounded(5)
+            .bg(t.background)
+            .border_1()
+            .border_color(t.border)
+            .items_center()
+            .text_size(11)
+            .text_color(t.muted)
+            .child(svg(icon("refresh")).size(11).flex_none())
+            .child(div().whitespace_nowrap().child("Retry")),
+        ),
       );
+    return canRetry ? stop(card) : card;
   }
 
   const sized = seg.w > 0 && seg.h > 0 ? fit(seg.w, seg.h, availW, 640) : null;
@@ -517,6 +549,7 @@ export function markdownViewer(ui) {
         (next, cx) => ui.act.setMode(next, cx),
       ),
     )
+    .child(button(t, "ro-md-reload", "refresh", "Reload Markdown & images (⌘R)", (cx) => ui.act.reload?.(cx)))
     .child(button(t, "ro-copy", "copy", "Copy Markdown", (cx) => ui.act.copyText(cx)))
     .child(button(t, "ro-save", "download", "Save to Downloads", (cx) => ui.act.save(cx)))
     .when(Boolean(p.terminal), (el) =>

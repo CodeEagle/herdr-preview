@@ -617,7 +617,7 @@ export async function probeFile(machine, path, timeoutMs = 15_000) {
   }
   const probed = st?.code === 0 ? m.parseProbe(st.stdout) : null;
   if (!probed) {
-    const err = new Error(`${base} isn't a file${machine ? ` on ${machine}` : ""} any more.`);
+    const err = new Error(`${base} not found${machine ? ` on ${machine}` : ""} (not created yet or moved).`);
     err.code = "ENOENT";
     throw err;
   }
@@ -727,7 +727,7 @@ export async function fetchFile(machine, path, { maxBytes = m.MAX_FILE, sshDest,
       throw err;
     }
     if (r.code === 3) {
-      const err = new Error(`${base} isn't a file on ${machine} any more.`);
+      const err = new Error(`${base} not found on ${machine} (not created yet or moved).`);
       err.code = "ENOENT";
       throw err;
     }
@@ -1861,7 +1861,7 @@ async function openCodeFile(machine, path, extra = {}, loadId = null, current = 
     }
     const size = st?.code === 0 ? m.parseSize(st.stdout) : null;
     if (size === null) {
-      const err = new Error(`${base} isn't a file${machine ? ` on ${machine}` : ""} any more.`);
+      const err = new Error(`${base} not found${machine ? ` on ${machine}` : ""} (not created yet or moved).`);
       err.code = "ENOENT";
       throw err;
     }
@@ -1932,6 +1932,28 @@ async function openCodeFile(machine, path, extra = {}, loadId = null, current = 
   });
 }
 
+export async function loadMarkdownViewProps(machine, path, loadId = null) {
+  const got = await fetchFile(machine, path, { needBytes: false });
+  const fetchDoneAt = Date.now();
+  throwIfCancelled(loadId);
+  if (got.size > m.MARKDOWN_MAX) {
+    return { tooLarge: true, local: got.local, cached: got.cached, fetchDoneAt };
+  }
+  const text = await readUtf8Fast(got.local, got.bytes);
+  const { segments, docImages, totalImages } = await prepareMarkdownSegments(text, machine, path, loadId);
+  throwIfCancelled(loadId);
+  return {
+    tooLarge: false,
+    text,
+    segments,
+    docImages,
+    totalImages,
+    local: got.local,
+    cached: got.cached,
+    fetchDoneAt,
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Unified Load-Before-Show file & web opener
 
@@ -1953,21 +1975,16 @@ export async function openFile(machine, path, extra = {}, current = () => true, 
   if (cat === "markdown") {
     const t0 = Date.now();
     const clickAge = extra.clickedAt ? t0 - extra.clickedAt : -1;
-    const got = await fetchFile(machine, path, { needBytes: false });
-    const tFetch = Date.now();
+    const loaded = await loadMarkdownViewProps(machine, path, loadId);
     if (!current()) return;
     throwIfCancelled(loadId);
-    if (got.size > m.MARKDOWN_MAX) {
+    if (loaded.tooLarge) {
       finishLoad(loadId);
-      if (!(await openInApp(got.local))) throw new Error(`macOS couldn't open ${m.baseName(path)}.`);
+      if (!(await openInApp(loaded.local))) throw new Error(`macOS couldn't open ${m.baseName(path)}.`);
       return;
     }
-    const text = await readUtf8Fast(got.local, got.bytes);
-    const { segments, docImages, totalImages } = await prepareMarkdownSegments(text, machine, path, loadId);
-    if (!current()) return;
-    throwIfCancelled(loadId);
     finishLoad(loadId);
-    logPerf(`md ${machine ?? "local"}:${m.baseName(path)} handoff=${clickAge}ms fetch=${tFetch - t0}ms imgs=${Date.now() - tFetch}ms total=${Date.now() - (extra.clickedAt || t0)}ms hit=${got.cached}`);
+    logPerf(`md ${machine ?? "local"}:${m.baseName(path)} handoff=${clickAge}ms fetch=${loaded.fetchDoneAt - t0}ms imgs=${Date.now() - loaded.fetchDoneAt}ms total=${Date.now() - (extra.clickedAt || t0)}ms hit=${loaded.cached}`);
     openOverlay({
       mod: MOD,
       kind: "window",
@@ -1976,12 +1993,13 @@ export async function openFile(machine, path, extra = {}, current = () => true, 
       height: 700,
       props: {
         ...extra,
+        openedAt: Date.now(),
         view: "markdown",
-        text,
-        segments,
-        docImages,
-        totalImages,
-        local: got.local,
+        text: loaded.text,
+        segments: loaded.segments,
+        docImages: loaded.docImages,
+        totalImages: loaded.totalImages,
+        local: loaded.local,
         name: m.baseName(path),
         machine: machine ?? null,
         path,
@@ -2289,9 +2307,10 @@ export async function openWeb(machine, url, cx, loadId = null, extra = {}) {
       return;
     }
 
-    // Direct localhost web app (BOTH local and remote): open in right-sidebar docked WebView scoped to this tab!
+    // Direct localhost web app (BOTH local and remote): open in right-sidebar docked WebView scoped to this tab
+    // (or floating foreground window when invoked from inside a floating overlay).
     const here = shared("layout");
-    const canDock = Boolean(here && hasFilesPanelInLayout());
+    const canDock = Boolean(!extra.forceWindow && here && hasFilesPanelInLayout());
     const activeSpaceObj = spaces().find((s) => s.active) ?? null;
     const activeSpace = activeSpaceObj?.id ?? extra.space ?? null;
     const activeTab = extra.tab ?? focused()?.tab ?? activeSpaceObj?.tabs?.find((t) => t.active)?.id ?? activeSpace;
