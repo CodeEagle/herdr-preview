@@ -586,7 +586,7 @@ async function forward({ machine, target, port: remotePort, host, auth, allowRem
 
 const SIZE = 'if [ -d "$1" ]; then exit 4; fi; [ -f "$1" ] && [ -r "$1" ] || exit 3; exec wc -c <"$1"';
 const HASH_SH = [
-  'if [ "$sz" -le 31457280 ]; then',
+  'if [ "$sz" -le 52428800 ]; then',
   '  if command -v sha256sum >/dev/null 2>&1; then h=$(sha256sum <"$p"); h=${h%%[[:space:]]*};',
   '  elif command -v openssl >/dev/null 2>&1; then h=$(openssl dgst -sha256 -r "$p"); h=${h%%[[:space:]]*};',
   '  elif [ -x /sbin/md5 ]; then h=$(/sbin/md5 -q "$p");',
@@ -664,6 +664,12 @@ async function readUtf8Fast(localPath, fallbackBytes = null) {
     const b = fallbackBytes ?? (await fs.readFile(localPath));
     return m.decodeUtf8(b);
   }
+}
+
+async function readHeadUtf8(localPath, maxBytes = 524_288) {
+  const r = await exec("/usr/bin/head", ["-c", String(maxBytes), localPath], { timeout: 10_000 }).catch(() => null);
+  if (r?.code === 0) return r.stdout ?? "";
+  return (await readUtf8Fast(localPath)).slice(0, maxBytes);
 }
 
 const pathHashCache = new Map();
@@ -1326,7 +1332,7 @@ async function fetchImageAsset(resolved, machine, timeoutMs) {
     const sec = Math.max(2, Math.ceil(timeoutMs / 1000));
     const r = await exec(
       "/usr/bin/curl",
-      ["-fsSL", "--max-time", String(sec), "--max-filesize", "10485760", "-o", local, "--", resolved.url],
+      ["-fsSL", "--max-time", String(sec), "--max-filesize", "52428800", "-o", local, "--", resolved.url],
       { timeout: timeoutMs + 2000 },
     ).catch((e) => ({ code: -1, stderr: message(e) }));
     if (r.code !== 0) {
@@ -1344,11 +1350,11 @@ async function fetchImageAsset(resolved, machine, timeoutMs) {
     let got;
     let actualPath = primary;
     try {
-      got = await fetchFile(machine, primary, { maxBytes: 25 * 1024 * 1024, timeoutMs, probe: resolved.probe ?? null, needBytes: false });
+      got = await fetchFile(machine, primary, { maxBytes: 50 * 1024 * 1024, timeoutMs, probe: resolved.probe ?? null, needBytes: false });
     } catch (e) {
       if (e?.code === "ENOENT" && resolved.fallbackPath) {
         const fb = await expandHome(machine, resolved.fallbackPath);
-        got = await fetchFile(machine, fb, { maxBytes: 25 * 1024 * 1024, timeoutMs, needBytes: false });
+        got = await fetchFile(machine, fb, { maxBytes: 50 * 1024 * 1024, timeoutMs, needBytes: false });
         actualPath = fb;
       } else {
         throw e;
@@ -1549,10 +1555,13 @@ async function prepareHtmlFiles(machine, path, loadId) {
 
   const got = await fetchFile(machine, path, { maxBytes: m.HTML_MAX, needBytes: false });
   throwIfCancelled(loadId);
-  // Decode UTF-8 in native Rust (~1ms for 1.2MB) instead of QuickJS loop (~2500ms)!
-  const text = await readUtf8Fast(got.local, got.bytes);
-  const pageTitle = extractHtmlTitle(text);
-  const { assets, maxUp } = extractHtmlAssets(text);
+  // For multi-MB single-file HTML bundles (e.g. inline base64 WebGL/GLB demos up to 50 MB),
+  // scan only the first 512 KB for <title> and external assets so QuickJS never regex-scans a 50 MB string!
+  const isLargeHtml = got.size > 2 * 1024 * 1024;
+  const text = isLargeHtml ? null : await readUtf8Fast(got.local, got.bytes);
+  const scanText = text ?? (await readHeadUtf8(got.local, 524_288));
+  const pageTitle = extractHtmlTitle(scanText);
+  const { assets, maxUp } = extractHtmlAssets(scanText);
   const upLevels = Math.max(maxUp, 2);
 
   const remoteDir = dirOf(path);
@@ -1670,7 +1679,12 @@ async function prepareHtmlFallback(machine, path, files, loadId) {
   const localHtml = files.localHtml;
   const baseDir = files.baseDir;
   const remoteRoot = files.remoteRoot;
-  const text = files.text ?? (await readUtf8Fast(localHtml));
+  let text = files.text;
+  if (text == null) {
+    const szRes = await exec("/bin/sh", ["-c", 'wc -c <"$1"', "sh", localHtml], { timeout: 3000 }).catch(() => null);
+    const localSize = szRes?.code === 0 ? (m.parseSize(szRes.stdout) ?? 0) : 0;
+    text = localSize > 2 * 1024 * 1024 ? await readHeadUtf8(localHtml, 524_288) : await readUtf8Fast(localHtml);
+  }
   const title = files.title ?? extractHtmlTitle(text);
 
   // Hydrate Reader segments (`<img>` and inline `<svg>`) into `data/herdr-preview/cache/` for GPUI `image()`
@@ -1829,11 +1843,38 @@ async function recoverTarget(repairTerminal, fragmentPath) {
   return null;
 }
 
+export async function readLargeCodePreview(machine, actualPath) {
+  const base = m.baseName(actualPath);
+  const where = machine ? { on: machine } : {};
+  const st = await exec("/bin/sh", ["-c", SIZE, "sh", actualPath], { ...where, timeout: 10_000 }).catch(() => null);
+  if (st?.code === 4) {
+    throw new Error(`${base} is a folder${machine ? ` on ${machine}` : ""}.`);
+  }
+  const size = st?.code === 0 ? m.parseSize(st.stdout) : null;
+  if (size === null) {
+    const err = new Error(`${base} not found${machine ? ` on ${machine}` : ""} (not created yet or moved).`);
+    err.code = "ENOENT";
+    throw err;
+  }
+  if (size > m.CODE_MAX) {
+    throw new Error(`${base} is ${Math.max(1, Math.round(size / 1048576))} MB · exceeds the ${Math.round(m.CODE_MAX / 1048576)} MB text preview limit.`);
+  }
+  if (size <= 2 * 1024 * 1024) {
+    const got = await fetchFile(machine, actualPath, { maxBytes: m.CODE_MAX, needBytes: false });
+    return await readUtf8Fast(got.local, got.bytes);
+  }
+  // 2 MB < size <= 50 MB: stream only the first 512 KB directly so preview is instant with zero 50 MB QuickJS allocation.
+  const headRes = await exec("/usr/bin/head", ["-c", "524288", actualPath], { ...where, timeout: 20_000 }).catch(() => null);
+  if (headRes?.code !== 0) {
+    throw new Error(`Couldn't read ${base}${machine ? ` from ${machine}` : ""}.`);
+  }
+  return `${headRes.stdout ?? ""}\n… (showing first 512 KB of ${Math.max(1, Math.round(size / 1048576))} MB file)`;
+}
+
 async function openCodeFile(machine, path, extra = {}, loadId = null, current = () => true) {
   let actualPath = path;
   let line = extra.line ?? null;
   let column = extra.column ?? null;
-  const base = m.baseName(actualPath);
 
   let text = await readTextFile(actualPath, { on: machine }).catch(() => null);
   throwIfCancelled(loadId);
@@ -1853,24 +1894,7 @@ async function openCodeFile(machine, path, extra = {}, loadId = null, current = 
   }
 
   if (text === null) {
-    // Distinguish missing file vs directory vs file > 1 MiB
-    const where = machine ? { on: machine } : {};
-    const st = await exec("/bin/sh", ["-c", SIZE, "sh", actualPath], { ...where, timeout: 10_000 }).catch(() => null);
-    if (st?.code === 4) {
-      throw new Error(`${base} is a folder${machine ? ` on ${machine}` : ""}.`);
-    }
-    const size = st?.code === 0 ? m.parseSize(st.stdout) : null;
-    if (size === null) {
-      const err = new Error(`${base} not found${machine ? ` on ${machine}` : ""} (not created yet or moved).`);
-      err.code = "ENOENT";
-      throw err;
-    }
-    if (size > m.CODE_MAX) {
-      throw new Error(`${base} is ${Math.round(size / 1048576)} MB · too large for text preview.`);
-    }
-    // 1 MiB < size <= 2 MiB: copy via fetchFile and decode UTF-8 in native Rust
-    const got = await fetchFile(machine, actualPath, { maxBytes: m.CODE_MAX, needBytes: false });
-    text = await readUtf8Fast(got.local, got.bytes);
+    text = await readLargeCodePreview(machine, actualPath);
   }
 
   if (!current()) return;

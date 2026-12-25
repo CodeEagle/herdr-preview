@@ -31,7 +31,7 @@ export const LOAD_TTL_MS = 45_000;
 export const INLINE_MAX = 256 * 1024;
 export const MAX_FILE = 100 * 1024 * 1024;
 export const VIDEO_MAX = 250 * 1024 * 1024;
-export const CODE_MAX = 2 * 1024 * 1024;
+export const CODE_MAX = 50 * 1024 * 1024;
 
 export const AUTH_SECONDS = 600;
 export const IDLE_MINUTES = 5;
@@ -48,12 +48,12 @@ export const isImage = (path) => IMAGE_RE.test(path ?? "");
 export const MARKDOWN_EXTS = ["md", "markdown"];
 const MARKDOWN_RE = new RegExp(`\\.(${MARKDOWN_EXTS.join("|")})$`, "i");
 export const isMarkdown = (path) => MARKDOWN_RE.test(path ?? "");
-export const MARKDOWN_MAX = 2 * 1024 * 1024;
+export const MARKDOWN_MAX = 50 * 1024 * 1024;
 
 export const HTML_EXTS = ["html", "htm"];
 const HTML_RE = new RegExp(`\\.(${HTML_EXTS.join("|")})$`, "i");
 export const isHtml = (path) => HTML_RE.test(path ?? "");
-export const HTML_MAX = 4 * 1024 * 1024;
+export const HTML_MAX = 50 * 1024 * 1024;
 
 export const VIDEO_EXTS = ["mp4", "webm", "mov", "m4v", "ogv", "mkv"];
 const VIDEO_RE = new RegExp(`\\.(${VIDEO_EXTS.join("|")})$`, "i");

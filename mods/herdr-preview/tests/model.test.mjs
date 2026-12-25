@@ -45,6 +45,9 @@ test("fileCategory routes Image, Video, Markdown, HTML, Document, Download, and 
   assert.equal(m.isViewable("/tmp/demo.mp4"), true);
   assert.equal(m.opensHere("/tmp/demo.mp4"), true);
   assert.equal(m.INLINE_MAX, 256 * 1024);
+  assert.equal(m.HTML_MAX, 50 * 1024 * 1024);
+  assert.equal(m.MARKDOWN_MAX, 50 * 1024 * 1024);
+  assert.equal(m.CODE_MAX, 50 * 1024 * 1024);
   assert.equal(m.VIDEO_MAX, 250 * 1024 * 1024);
 });
 

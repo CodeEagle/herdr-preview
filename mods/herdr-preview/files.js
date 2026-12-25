@@ -820,11 +820,11 @@ export class FilesController {
 
     cx.spawn(async (cx) => {
       try {
-        const text = await readTextFile(absPath, { on });
+        let text = await readTextFile(absPath, { on }).catch(() => null);
         if (!current() || host.isCancelled(loadId)) return;
         if (text === null) {
-          notify({ title: `Couldn't open ${base}`, body: "This file is no longer available or exceeds 1 MB.", level: "error" });
-          return;
+          text = await host.readLargeCodePreview(on, absPath);
+          if (!current() || host.isCancelled(loadId)) return;
         }
         if (text.includes("\0")) {
           notify({ title: `Binary file: ${base}`, body: "No text preview available.", level: "warning" });

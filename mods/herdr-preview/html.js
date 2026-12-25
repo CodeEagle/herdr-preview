@@ -4,7 +4,7 @@
 import { hasControl } from "./model.js";
 
 export const MAX_HTML_ASSETS = 24;
-export const MAX_HTML_ASSET_BYTES = 5 * 1024 * 1024;
+export const MAX_HTML_ASSET_BYTES = 50 * 1024 * 1024;
 export const HTML_SNAPSHOT_TIMEOUT_MS = 6_000;
 
 const decodeBasicEntities = (s) =>

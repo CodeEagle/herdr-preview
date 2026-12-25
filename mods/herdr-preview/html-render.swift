@@ -646,8 +646,8 @@ private final class LocalHTTPServer {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: hc)
         proc.arguments = [
-            "exec", "--on", machine, "--timeout", "10", "--",
-            "/bin/sh", "-c", "[ -f \"$1\" ] && [ -r \"$1\" ] && [ \"$(wc -c <\"$1\")\" -le 26214400 ] && exec cat <\"$1\"",
+            "exec", "--on", machine, "--timeout", "30", "--",
+            "/bin/sh", "-c", "[ -f \"$1\" ] && [ -r \"$1\" ] && [ \"$(wc -c <\"$1\")\" -le 52428800 ] && exec cat <\"$1\"",
             "sh", remotePath,
         ]
         let outPipe = Pipe()

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { extractHtmlTitle, extractHtmlAssets, parseHtmlReaderSegments } from "../html.js";
+import { extractHtmlTitle, extractHtmlAssets, parseHtmlReaderSegments, MAX_HTML_ASSET_BYTES } from "../html.js";
 
 const extUrl = (host, path) => ["https:", "", host, path].join("/");
 
@@ -74,4 +74,5 @@ test("parseHtmlReaderSegments strips head/style/script and extracts img & inline
   assert.equal(segs[3].type, "html");
   assert.match(segs[3].html, /next page/);
   assert.equal(segs.some((s) => s.type === "html" && /ignored/.test(s.html)), false);
+  assert.equal(MAX_HTML_ASSET_BYTES, 50 * 1024 * 1024);
 });
